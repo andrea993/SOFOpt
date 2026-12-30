@@ -21,7 +21,7 @@ int main()
 
     try {
         auto problem = SOFOpt_ExecProtocol::ReadProblem(std::cin);
-        // Experimental: replace the spectral measure of the request, or select the algorithm and the time limit.
+        // Options that are not part of the request, and a replacement of its spectral measure.
         if (const char* measure = std::getenv("SOFOPT_SPECTRAL_MEASURE"))
             problem.spectral_measure = SpectralMeasureFromName(measure);
         if (const char* algorithm = std::getenv("SOFOPT_ALGORITHM"))

@@ -67,7 +67,7 @@ SOF_Result SolveOutputFeedback(const SOF_Problem& problem)
     if (problem.beta == 0.0) {
         SOF_Problem resolved = problem;
         resolved.beta = DefaultBeta(problem.spectral_measure);
-        return SOFOpt_SQP::Optim_KxOut(resolved);
+        return Optim_KxOut(resolved);
     }
-    return SOFOpt_SQP::Optim_KxOut(problem);
+    return Optim_KxOut(problem);
 }

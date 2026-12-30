@@ -13,10 +13,6 @@ namespace SOFOpt_ExecProtocol
 // misinterpreting each other.
 constexpr std::uint32_t kRequestMagic = 0x3442464fU;
 constexpr std::uint32_t kResponseMagic = 0x3142464fU;
-// Request headers of older versions, recognized only to reject them clearly.
-constexpr std::uint32_t kLegacyRequestMagicV1 = 0x3142464fU;
-constexpr std::uint32_t kLegacyRequestMagicV2 = 0x3242464fU;
-constexpr std::uint32_t kLegacyRequestMagicV3 = 0x3342464fU;
 // Values of the spectral_measure field.
 constexpr std::int32_t kMeasureLogSumExp = 0;
 constexpr std::int32_t kMeasureEnergyTrace = 1;

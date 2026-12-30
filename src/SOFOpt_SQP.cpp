@@ -1,25 +1,183 @@
 #include "SOFOpt_SQP.hpp"
 
-#include <limits>
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <tuple>
+#include <vector>
 
+#include <nlopt.h>
+
+#include "ControlAlgebra.hpp"
 #include "ProjectedGradient.hpp"
 #include "StructuredSqp.hpp"
 
 namespace
 {
-// A function of the lifted gain restricted to x = base + Z t. An empty Z leaves x unchanged.
+constexpr double kXtolRel = 1e-8;
+constexpr double kConstraintTolerance = 1e-6;
+
+// Prescribed entry of Ky.
+struct FixedEntry
+{
+    int input;
+    int output;
+    double value;
+};
+
+// The lifted problem in x = vec(Kx), in the working coordinates.
+struct LiftedProblem
+{
+    ControlAlgebra::StateSpace ss;
+    MatrixXd Q;
+    MatrixXd R;
+    VectorXd X0;
+    double reference_cost;
+    ControlAlgebra::SoftPlus_Pars softplus;
+    double alpha_max;
+    double beta;
+    SpectralMeasure spectral_measure;
+
+    MatrixXd null_space; // Basis of ker(C)
+    MatrixXd C_pinv;     // Ky = Kx pinv(C) when Kx vanishes on ker(C)
+    std::vector<FixedEntry> fixed_entries;
+
+    // Equality constraints E^T x = e: Kx null_space = 0, then the fixed entries of Ky.
+    MatrixXd E;
+    VectorXd e;
+
+    // Closed loop at the last gain evaluated with the energy trace: the cost and
+    // the spectral constraint are evaluated at the same points.
+    struct ClosedLoop
+    {
+        VectorXd x;
+        MatrixXd A;
+        ControlAlgebra::SchurForm schur;
+        double alpha = 0.0;
+        MatrixXd gradient; // Empty until requested
+    } closed_loop;
+
+    int Nx() const { return static_cast<int>(ss.A.rows()); }
+    int Nu() const { return static_cast<int>(ss.B.cols()); }
+};
+
+void BuildEqualities(LiftedProblem &lifted)
+{
+    const int Nx = lifted.Nx(), Nu = lifted.Nu();
+    const int null_size = static_cast<int>(lifted.null_space.cols());
+    const int fixed_size = static_cast<int>(lifted.fixed_entries.size());
+    lifted.E = MatrixXd::Zero(Nx * Nu, Nu * null_size + fixed_size);
+    lifted.e = VectorXd::Zero(Nu * null_size + fixed_size);
+
+    // Row i of Kx occupies the entries i, i + Nu, i + 2 Nu, ... of x.
+    const auto row = [&](const int column, const int i) {
+        return Eigen::Map<VectorXd, 0, Eigen::InnerStride<>>(lifted.E.col(column).data() + i, Nx, Eigen::InnerStride<>(Nu));
+    };
+    int column = 0;
+    for (int j = 0; j < null_size; ++j)
+        for (int i = 0; i < Nu; ++i)
+            row(column++, i) = lifted.null_space.col(j);
+    for (const auto &entry : lifted.fixed_entries) {
+        lifted.e(column) = entry.value;
+        row(column++, entry.input) = lifted.C_pinv.col(entry.output);
+    }
+}
+
+const LiftedProblem::ClosedLoop &ClosedLoopAt(LiftedProblem &lifted, const double *x, const bool need_gradient)
+{
+    auto &last = lifted.closed_loop;
+    const Eigen::Map<const VectorXd> point(x, lifted.Nx() * lifted.Nu());
+    const bool same_point = last.x.size() == point.size() && last.x == point;
+    if (same_point && (!need_gradient || last.gradient.size() != 0))
+        return last;
+    if (!same_point) {
+        last.x.resize(0); // Nothing is valid if the decomposition throws
+        last.gradient.resize(0, 0);
+        last.A = lifted.ss.A - lifted.ss.B * Eigen::Map<const MatrixXd>(x, lifted.Nu(), lifted.Nx());
+        last.schur = ControlAlgebra::RealSchur(last.A);
+    }
+    auto [alpha, gradient] = EnergyTraceFromSchur(last.schur, last.A, lifted.beta, need_gradient);
+    last.alpha = alpha;
+    last.gradient = std::move(gradient);
+    last.x = point;
+    return last;
+}
+
+// Regularized cost, centered by the constant full-state LQR cost: the minimizer and the gradient
+// do not change, but the numerical scale of the stopping and line-search tests improves.
+double Cost(unsigned, const double *x, double *grad, void *data)
+{
+    auto &lifted = *static_cast<LiftedProblem *>(data);
+    const Eigen::Map<const MatrixXd> Kx(x, lifted.Nu(), lifted.Nx());
+
+    MatrixXd gradient;
+    MatrixXd *gradient_ptr = grad != nullptr ? &gradient : nullptr;
+    double J;
+    if (lifted.spectral_measure == SpectralMeasure::EnergyTrace) {
+        const auto &closed_loop = ClosedLoopAt(lifted, x, grad != nullptr);
+        J = ControlAlgebra::LQR_SoftCostEval(Kx, lifted.ss, lifted.Q, lifted.R, lifted.X0, lifted.softplus,
+                                             closed_loop.schur, closed_loop.alpha, &closed_loop.gradient, gradient_ptr);
+    } else {
+        J = ControlAlgebra::LQR_SoftCostEval(Kx, lifted.ss, lifted.Q, lifted.R, lifted.X0, lifted.softplus,
+                                             lifted.beta, lifted.spectral_measure, gradient_ptr);
+    }
+    if (grad != nullptr)
+        Eigen::Map<MatrixXd>(grad, lifted.Nu(), lifted.Nx()) = gradient;
+
+    // The cost is a quadratic form with a positive semidefinite matrix. A negative value means
+    // that the shifted closed loop is at the stability limit within rounding: reject the point.
+    if (J < 0.0)
+        return std::numeric_limits<double>::infinity();
+    return J - lifted.reference_cost;
+}
+
+// Smooth spectral abscissa minus its upper bound.
+double SpectralConstraint(unsigned, const double *x, double *grad, void *data)
+{
+    auto &lifted = *static_cast<LiftedProblem *>(data);
+    double alpha;
+    MatrixXd G_alpha;
+    if (lifted.spectral_measure == SpectralMeasure::EnergyTrace) {
+        const auto &closed_loop = ClosedLoopAt(lifted, x, grad != nullptr);
+        alpha = closed_loop.alpha;
+        G_alpha = closed_loop.gradient;
+    } else {
+        const MatrixXd Acl = lifted.ss.A - lifted.ss.B * Eigen::Map<const MatrixXd>(x, lifted.Nu(), lifted.Nx());
+        if (grad != nullptr)
+            std::tie(alpha, G_alpha) = SmoothAbscissaGradient(Acl, lifted.beta, lifted.spectral_measure);
+        else
+            alpha = SmoothAbscissaValue(Acl, lifted.beta, lifted.spectral_measure);
+    }
+    if (grad != nullptr)
+        Eigen::Map<MatrixXd>(grad, lifted.Nu(), lifted.Nx()) = -lifted.ss.B.transpose() * G_alpha;
+    return alpha - lifted.alpha_max;
+}
+
+// E^T x - e in the form required by NLopt.
+void Equalities(unsigned, double *result, unsigned, const double *x, double *grad, void *data)
+{
+    const auto &lifted = *static_cast<const LiftedProblem *>(data);
+    if (grad != nullptr)
+        std::copy(lifted.E.data(), lifted.E.data() + lifted.E.size(), grad);
+    const Eigen::Map<const MatrixXd> Kx(x, lifted.Nu(), lifted.Nx());
+    Eigen::Map<MatrixXd>(result, lifted.Nu(), lifted.null_space.cols()) = Kx * lifted.null_space;
+    result += lifted.Nu() * lifted.null_space.cols();
+    for (const auto &entry : lifted.fixed_entries)
+        *result++ = Kx.row(entry.input).dot(lifted.C_pinv.col(entry.output)) - entry.value;
+}
+
+// A function of x restricted to x = base + Z t. An empty base leaves x unchanged.
 struct AffineFunction
 {
     nlopt_func function;
-    SOFOpt_SQP::OptData *data;
-    Eigen::MatrixXd Z;
-    Eigen::VectorXd base;
+    LiftedProblem *data;
+    MatrixXd Z;
+    VectorXd base;
 
-    Eigen::VectorXd Expand(const Eigen::VectorXd &t) const
+    VectorXd Expand(const VectorXd &t) const
     {
-        return base.size() == 0 ? t : Eigen::VectorXd(base + Z * t);
+        return base.size() == 0 ? t : VectorXd(base + Z * t);
     }
 
     static double Evaluate(unsigned n, const double *t, double *grad, void *self_ptr)
@@ -27,412 +185,139 @@ struct AffineFunction
         const auto &self = *static_cast<const AffineFunction *>(self_ptr);
         if (self.base.size() == 0)
             return self.function(n, t, grad, self.data);
-        const Eigen::VectorXd x = self.Expand(Eigen::Map<const Eigen::VectorXd>(t, n));
-        Eigen::VectorXd full_gradient(grad != nullptr ? x.size() : 0);
+        const VectorXd x = self.Expand(Eigen::Map<const VectorXd>(t, n));
+        VectorXd full_gradient(grad != nullptr ? x.size() : 0);
         const double value = self.function(static_cast<unsigned>(x.size()), x.data(), grad != nullptr ? full_gradient.data() : nullptr, self.data);
         if (grad != nullptr)
-            Eigen::Map<Eigen::VectorXd>(grad, n) = self.Z.transpose() * full_gradient;
+            Eigen::Map<VectorXd>(grad, n) = self.Z.transpose() * full_gradient;
         return value;
     }
+
+    ProjectedGradient::Function AsFunction()
+    {
+        return [this](const VectorXd &point, VectorXd *gradient) {
+            return Evaluate(static_cast<unsigned>(point.size()), point.data(), gradient ? gradient->data() : nullptr, this);
+        };
+    }
 };
+
+std::string Minimize(const SOF_Problem &problem, LiftedProblem &lifted, AffineFunction &objective, AffineFunction &constraint, VectorXd &x)
+{
+    if (x.size() == 0)
+        return "SUCCESS"; // Every entry of Ky is fixed
+
+    const bool lifted_variables = !problem.output_gain_variables;
+    const MatrixXd E = lifted_variables ? lifted.E : MatrixXd(x.size(), 0);
+    const VectorXd e = lifted_variables ? lifted.e : VectorXd(0);
+
+    const auto run = [&](const auto &minimize, auto options) {
+        options.xtol_rel = kXtolRel;
+        options.constraint_tolerance = kConstraintTolerance;
+        options.max_time = problem.max_time;
+        return minimize(objective.AsFunction(), constraint.AsFunction(), E, e, x, options).status;
+    };
+    if (problem.algorithm == OptimizationAlgorithm::StructuredSqp)
+        return run(StructuredSqp::Minimize, StructuredSqp::Options{});
+    if (problem.algorithm == OptimizationAlgorithm::ProjectedGradient)
+        return run(ProjectedGradient::Minimize, ProjectedGradient::Options{});
+
+    nlopt_opt opt = CreateNloptOptimizer(problem.algorithm, static_cast<unsigned>(x.size()), kXtolRel);
+    if (E.cols() > 0) {
+        const std::vector<double> tolerances(E.cols(), kConstraintTolerance);
+        nlopt_add_equality_mconstraint(opt, static_cast<unsigned>(E.cols()), Equalities, &lifted, tolerances.data());
+    }
+    nlopt_add_inequality_constraint(opt, AffineFunction::Evaluate, &constraint, kConstraintTolerance);
+    nlopt_set_min_objective(opt, AffineFunction::Evaluate, &objective);
+    if (problem.max_time > 0.0)
+        nlopt_set_maxtime(opt, problem.max_time);
+    // The default first step of the derivative-free methods ignores the scale of the gain.
+    if (problem.algorithm == OptimizationAlgorithm::Cobyla || problem.algorithm == OptimizationAlgorithm::AuglagSbplx)
+        nlopt_set_initial_step1(opt, std::max(1e-3, 0.1 * x.norm() / std::sqrt(double(x.size()))));
+
+    double minimum;
+    const std::string status = nlopt_result_to_string(nlopt_optimize(opt, x.data(), &minimum));
+    nlopt_destroy(opt);
+    return status;
+}
 } // namespace
 
-SOF_Result SOFOpt_SQP::Optim_KxOut(const SOF_Problem &problem)
+SOF_Result Optim_KxOut(const SOF_Problem &problem)
 {
-    int Nx = problem.A.rows();
-    int Nu = problem.B.cols();
-    int Ny = problem.C.rows();
+    const int Nx = static_cast<int>(problem.A.rows());
+    const int Nu = static_cast<int>(problem.B.cols());
+    const ControlAlgebra::StateSpace ss{problem.A, problem.B, problem.C};
+    const auto [Kx_lqr, P] = ControlAlgebra::K_LQRc(ss.A, ss.B, problem.Q, problem.R);
+    const MatrixXd Kx0 = problem.Kx0.size() == 0 ? Kx_lqr : problem.Kx0;
 
-    std::map<std::pair<int, int>, double> constraintGainMap;
-    if ((problem.ConstraintGain.rows() > 0 || problem.ConstraintGain.cols() > 0))
-    {
-        if (problem.ConstraintGain.rows() != Nu || problem.ConstraintGain.cols() != Ny)
-            throw std::invalid_argument("The ConstraintGain matrix must have the same dimensions as the Ky matrix");
-
-        if (problem.ConstraintGainValues.rows() != Nu || problem.ConstraintGainValues.cols() != Ny)
-            throw std::invalid_argument("The ConstraintGainValues matrix must have the same dimensions as the Ky matrix");
-
-        for (int i = 0; i < problem.ConstraintGain.rows(); ++i)
-        {
-            for (int j = 0; j < problem.ConstraintGain.cols(); ++j)
-            {
-                if (problem.ConstraintGain(i, j))
-                    constraintGainMap[std::make_pair(i, j)] = problem.ConstraintGainValues(i, j);
-            }
-        }
-    }
-
-    auto ss = ControlAlgebra::StateSpace{problem.A, problem.B, problem.C, Eigen::MatrixXd::Zero(problem.C.rows(), problem.B.cols())};
-
-    auto lqr_sol = ControlAlgebra::K_LQRc(ss, problem.Q, problem.R);
-    Eigen::MatrixXd Kx_lqr = std::move(lqr_sol.first);
-    Eigen::MatrixXd P = std::move(lqr_sol.second);
-    Eigen::MatrixXd Kx = problem.Kx0.size() == 0 ? Kx_lqr : problem.Kx0;
-
-    Eigen::MatrixXd Psqrt;
-    if (problem.use_P_precond) // Change coordinates using the Riccati solution as a preconditioner.
-    {
-        Eigen::LLT<Eigen::MatrixXd> llt(P);
+    // Working coordinates x = T z: the Riccati solution becomes the identity.
+    MatrixXd T = MatrixXd::Identity(Nx, Nx);
+    if (problem.use_P_precond) {
+        const Eigen::LLT<MatrixXd> llt(P);
         if (llt.info() != Eigen::Success)
             throw std::runtime_error("The LQR Riccati solution is not positive definite");
-        Eigen::MatrixXd L = llt.matrixL();
-        Psqrt = L.transpose().triangularView<Eigen::Upper>().solve(Eigen::MatrixXd::Identity(Nx, Nx));// preconditioning matrix
+        const MatrixXd L = llt.matrixL();
+        T = L.transpose().triangularView<Eigen::Upper>().solve(MatrixXd::Identity(Nx, Nx));
     }
-    else
-    {
-        Psqrt = MatrixXd::Identity(Nx, Nx);
-    }
+    const MatrixXd T_inverse = T.inverse();
 
-    ControlAlgebra::StateSpace ss_P = ControlAlgebra::StateTransform(ss, Psqrt.inverse());
-    Eigen::MatrixXd Kx_P = Kx * Psqrt;
-    Eigen::MatrixXd Kx_lqr_P = Kx_lqr * Psqrt;
-    Eigen::MatrixXd Q_P = Psqrt.transpose() * problem.Q * Psqrt;
-    Eigen::MatrixXd R_P = problem.R;
-    Eigen::VectorXd X0_P = Psqrt.inverse() * problem.X0;
+    LiftedProblem lifted;
+    lifted.ss = ControlAlgebra::StateTransform(ss, T_inverse);
+    lifted.Q = T.transpose() * problem.Q * T;
+    lifted.R = problem.R;
+    lifted.X0 = T_inverse * problem.X0;
+    lifted.beta = problem.beta;
+    lifted.spectral_measure = problem.spectral_measure;
+    lifted.null_space = ControlAlgebra::Ker(lifted.ss.C);
+    lifted.C_pinv = lifted.ss.C.transpose() * (lifted.ss.C * lifted.ss.C.transpose()).inverse();
+    for (int i = 0; i < Nu; ++i)
+        for (int j = 0; j < problem.C.rows(); ++j)
+            if (problem.ConstraintGain(i, j))
+                lifted.fixed_entries.push_back({i, j, problem.ConstraintGainValues(i, j)});
+    BuildEqualities(lifted);
 
-    auto Acl_lqr = ss_P.A - ss_P.B*Kx_lqr_P;
-    auto sp_pars = ControlAlgebra::SoftPlusParsFromPoles(Acl_lqr, problem.r, problem.c);
-
-    // The exponential measures use the true LQR abscissa: the bound does not depend
-    // on beta, and since alpha <= measure it also holds for the true abscissa.
-    // LogSumExp keeps its original bound, relative to its own value at the LQR gain.
+    const MatrixXd Kx_lqr_T = Kx_lqr * T;
+    const MatrixXd Acl_lqr = lifted.ss.A - lifted.ss.B * Kx_lqr_T;
+    lifted.softplus = ControlAlgebra::SoftPlusParsFromPoles(Acl_lqr, problem.r, problem.c);
+    // The energy trace uses the true LQR abscissa: the bound does not depend on beta, and since
+    // alpha <= measure it also holds for the true abscissa. The bound of LogSumExp is relative to
+    // its own value at the LQR gain.
     const double lqr_abscissa = problem.spectral_measure == SpectralMeasure::LogSumExp
         ? SmoothAbscissaValue(Acl_lqr, problem.beta, problem.spectral_measure)
-        : ControlAlgebra::SpectralAbscissaSchurValue(Acl_lqr);
-    const double s_alpha_max = lqr_abscissa * problem.rho_alpha;
-        
-    double reference_cost = ControlAlgebra::LQR_CostEval(Kx_lqr_P, ss_P, Q_P, R_P, X0_P);
+        : ControlAlgebra::SpectralAbscissa(Acl_lqr);
+    lifted.alpha_max = lqr_abscissa * problem.rho_alpha;
 
-    auto OutputNullSpace = ControlAlgebra::Ker(ss_P.C);
-    auto OutputUsefulSpace = ss_P.C.transpose() * (ss_P.C * ss_P.C.transpose()).inverse(); // pinv(C), complementary to ker(C)
-
-    // Create an OptData structure to hold the parameters
-    auto constant_NullGain_Gradient = Constant_NullGain_Gradient(ss_P, OutputNullSpace);
-    auto constant_ConstraintGain_Gradient = Constant_Constraint_Gradient(ss_P, OutputUsefulSpace, constraintGainMap);
-
-    SOFOpt_SQP::OptData optData = {
-        ss_P,
-        Q_P,
-        R_P,
-        X0_P,
-        reference_cost,
-        OutputNullSpace,
-        OutputUsefulSpace,
-        constraintGainMap,
-        constant_NullGain_Gradient,
-        constant_ConstraintGain_Gradient,
-        sp_pars,
-        s_alpha_max,
-        problem.beta,
-        problem.spectral_measure
-    };
-
+    const double lqr_cost = ControlAlgebra::LQR_CostEval(Kx_lqr_T, lifted.ss, lifted.Q, lifted.R, lifted.X0);
     // AUGLAG derives its first penalty from the initial cost: centering would make it zero.
-    if (IsAugmentedLagrangian(problem.algorithm))
-        optData.reference_cost = 0.0;
+    lifted.reference_cost = IsAugmentedLagrangian(problem.algorithm) ? 0.0 : lqr_cost;
 
-    const double xtol_rel = 1e-8;
-    const bool use_nlopt = problem.algorithm != OptimizationAlgorithm::ProjectedGradient &&
-                           problem.algorithm != OptimizationAlgorithm::StructuredSqp;
-
-    // Null gain constraints
-    auto nullGain_constraint = [](unsigned m, double *result, unsigned n, const double *x, double *grad, void *data) -> void
-    {
-        auto optData_ptr = reinterpret_cast<OptData *>(data);
-        int Nx = optData_ptr->ss.A.rows();
-        int Nu = optData_ptr->ss.B.cols();
-
-        if (grad != nullptr)
-        {
-            std::copy(optData_ptr->constant_NullGain_Gradient.data(),
-                      optData_ptr->constant_NullGain_Gradient.data() + optData_ptr->constant_NullGain_Gradient.size(),
-                      grad);
-        }
-
-        auto Kx = Eigen::Map<const Eigen::MatrixXd>(x, Nu, Nx);
-        auto K_null = Eigen::Map<Eigen::MatrixXd>(result, Nu, optData_ptr->OutputNullSpace.cols());
-        K_null = Kx * optData_ptr->OutputNullSpace;
-    };
-    auto nullGain_constraint_TOL = std::vector<double>(Nu * OutputNullSpace.cols(), 1e-6);
-
-    // Fixed Ky-entry constraints.
-    auto gain_constraint = [](unsigned m, double *result, unsigned n, const double *x, double *grad, void *data) -> void
-    {
-        auto optData_ptr = reinterpret_cast<OptData*>(data);
-        int Nx = optData_ptr->ss.A.rows();
-        int Nu = optData_ptr->ss.B.cols();
-
-        if (grad != nullptr)
-        {
-            std::copy(optData_ptr->constant_ConstraintGain_Gradient.data(),
-                      optData_ptr->constant_ConstraintGain_Gradient.data() + optData_ptr->constant_ConstraintGain_Gradient.size(),
-                      grad);
-        }
-
-        auto Kx = Eigen::Map<const Eigen::MatrixXd>(x, Nu, Nx);
-        int i = 0;
-
-        for (const auto &constr_item : optData_ptr->constraintGainMap)
-        {
-            const auto &c_idx = constr_item.first;
-            const auto value = constr_item.second;
-            result[i++] =
-                Kx.row(c_idx.first).dot(optData_ptr->OutputUsefulSpace.col(c_idx.second)) - value;
-        }
-    };
-    auto gain_constraint_TOL = std::vector<double>(constraintGainMap.size(), 1e-6);
-
-    // Schur spectral constraints
-    auto eigen_constraint = [](unsigned n, const double *x, double *grad, void *data) -> double
-    {
-        auto optData_ptr = reinterpret_cast<OptData *>(data);
-
-        int Nx = optData_ptr->ss.A.rows();
-        int Nu = optData_ptr->ss.B.cols();
-
-        if (optData_ptr->spectral_measure == SpectralMeasure::EnergyTrace)
-        {
-            const auto &closed_loop = ClosedLoopAt(*optData_ptr, x, grad != nullptr);
-            if (grad != nullptr)
-                Eigen::Map<Eigen::MatrixXd>(grad, Nu, Nx) = -optData_ptr->ss.B.transpose() * closed_loop.gradient;
-            return closed_loop.alpha - optData_ptr->s_alpha_max;
-        }
-
-        auto Kx = Eigen::Map<const Eigen::MatrixXd>(x, Nu, Nx);
-        auto Acl = optData_ptr->ss.A - optData_ptr->ss.B * Kx;
-       
-        if (grad != nullptr)
-        {           
-            auto [alpha, dAcldalpha] =
-                SmoothAbscissaGradient(Acl, optData_ptr->beta, optData_ptr->spectral_measure, &optData_ptr->P);
-            Eigen::Map<Eigen::MatrixXd>(grad, Nu, Nx) = -optData_ptr->ss.B.transpose()*dAcldalpha;
-            return alpha - optData_ptr->s_alpha_max;
-        }
-        else
-        {
-            return SmoothAbscissaValue(Acl, optData_ptr->beta, optData_ptr->spectral_measure) - optData_ptr->s_alpha_max;
-        }
-    };
-    auto eigen_constraint_TOL = 1e-6;
-    std::string status;
-
-    // Affine equality constraints E^T x = e: null gains, then fixed Ky entries.
-    const int Nnull = Nu * OutputNullSpace.cols();
-    const int Nfixed = constraintGainMap.size();
-    optData.E.resize(Nx * Nu, Nnull + Nfixed);
-    optData.E.leftCols(Nnull) = Eigen::Map<const Eigen::MatrixXd>(optData.constant_NullGain_Gradient.data(), Nx * Nu, Nnull);
-    optData.E.rightCols(Nfixed) = Eigen::Map<const Eigen::MatrixXd>(optData.constant_ConstraintGain_Gradient.data(), Nx * Nu, Nfixed);
-    optData.e = Eigen::VectorXd::Zero(Nnull + Nfixed);
-    {
-        int index = Nnull;
-        for (const auto &constr_item : constraintGainMap)
-            optData.e(index++) = constr_item.second;
-    }
-
-    Eigen::VectorXd x = Eigen::Map<const Eigen::VectorXd>(Kx_P.data(), Kx_P.size());
+    const MatrixXd Kx0_T = Kx0 * T;
+    VectorXd x = Eigen::Map<const VectorXd>(Kx0_T.data(), Kx0_T.size());
 
     // Affine set of the output-feedback gains: x = base + Z t, with Z orthonormal and one t for
-    // each free entry of Ky. t = Z^T x is the nearest admissible gain in the current coordinates:
+    // each free entry of Ky. t = Z^T x is the nearest admissible gain in the working coordinates:
     // with the preconditioner, the distance is measured in the Riccati metric.
-    AffineFunction objective{SOFOpt_SQP::Fitness, &optData, {}, {}};
-    AffineFunction constraint{eigen_constraint, &optData, {}, {}};
-    if (problem.output_gain_variables)
-    {
+    AffineFunction objective{Cost, &lifted, {}, {}};
+    AffineFunction constraint{SpectralConstraint, &lifted, {}, {}};
+    if (problem.output_gain_variables) {
         const int n = Nx * Nu;
-        Eigen::MatrixXd Z = Eigen::MatrixXd::Identity(n, n);
-        Eigen::VectorXd base = Eigen::VectorXd::Zero(n);
-        if (optData.E.cols() > 0)
-        {
-            const Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(optData.E);
-            const Eigen::MatrixXd full_basis = qr.householderQ() * Eigen::MatrixXd::Identity(n, n);
+        MatrixXd Z = MatrixXd::Identity(n, n);
+        VectorXd base = VectorXd::Zero(n);
+        if (lifted.E.cols() > 0) {
+            const Eigen::ColPivHouseholderQR<MatrixXd> qr(lifted.E);
+            const MatrixXd full_basis = qr.householderQ() * MatrixXd::Identity(n, n);
             Z = full_basis.rightCols(n - qr.rank());
-            base = optData.E.transpose().completeOrthogonalDecomposition().solve(optData.e);
+            base = lifted.E.transpose().completeOrthogonalDecomposition().solve(lifted.e);
         }
         objective.Z = constraint.Z = Z;
         objective.base = constraint.base = base;
         x = Z.transpose() * x;
     }
 
-    if (x.size() == 0)
-        status = "SUCCESS"; // every entry of Ky is fixed
-    else if (use_nlopt)
-    {
-        nlopt_opt opt = CreateNloptOptimizer(problem.algorithm, x.size(), xtol_rel);
-        if (!problem.output_gain_variables)
-        {
-            if (!nullGain_constraint_TOL.empty())
-                nlopt_add_equality_mconstraint(opt, Nu * OutputNullSpace.cols(), nullGain_constraint, &optData, nullGain_constraint_TOL.data());
-            if (!gain_constraint_TOL.empty())
-                nlopt_add_equality_mconstraint(opt, constraintGainMap.size(), gain_constraint, &optData, gain_constraint_TOL.data());
-        }
-        nlopt_add_inequality_constraint(opt, AffineFunction::Evaluate, &constraint, eigen_constraint_TOL);
-        nlopt_set_min_objective(opt, AffineFunction::Evaluate, &objective);
-        if (problem.max_time > 0.0)
-            nlopt_set_maxtime(opt, problem.max_time);
-
-        // The default first step of the derivative-free methods ignores the scale of the gain.
-        if (problem.algorithm == OptimizationAlgorithm::Cobyla || problem.algorithm == OptimizationAlgorithm::AuglagSbplx)
-            nlopt_set_initial_step1(opt, std::max(1e-3, 0.1 * x.norm() / std::sqrt(double(x.size()))));
-
-        double minf;
-        status = nlopt_result_to_string(nlopt_optimize(opt, x.data(), &minf));
-
-        // Destroy the nlopt_opt object to free resources
-        nlopt_destroy(opt);
-    }
-    else
-    {
-        const auto wrap = [](AffineFunction &function) {
-            return [&function](const Eigen::VectorXd &point, Eigen::VectorXd *gradient) {
-                return AffineFunction::Evaluate(static_cast<unsigned>(point.size()), point.data(), gradient ? gradient->data() : nullptr, &function);
-            };
-        };
-        const Eigen::MatrixXd E = problem.output_gain_variables ? Eigen::MatrixXd(x.size(), 0) : optData.E;
-        const Eigen::VectorXd e = problem.output_gain_variables ? Eigen::VectorXd(0) : optData.e;
-        if (problem.algorithm == OptimizationAlgorithm::StructuredSqp)
-        {
-            StructuredSqp::Options options;
-            options.xtol_rel = xtol_rel;
-            options.constraint_tolerance = eigen_constraint_TOL;
-            options.max_time = problem.max_time;
-            status = StructuredSqp::Minimize(wrap(objective), wrap(constraint), E, e, x, options).status;
-        }
-        else
-        {
-            ProjectedGradient::Options options;
-            options.xtol_rel = xtol_rel;
-            options.constraint_tolerance = eigen_constraint_TOL;
-            options.max_time = problem.max_time;
-            status = ProjectedGradient::Minimize(wrap(objective), wrap(constraint), E, e, x, options).status;
-        }
-    }
+    const std::string status = Minimize(problem, lifted, objective, constraint, x);
     x = objective.Expand(x);
-    Kx_P = Eigen::Map<const Eigen::MatrixXd>(x.data(), Nu, Nx);
 
-    //convert result to original coordinates
-    Kx = Kx_P * Psqrt.inverse();
-
-    // std::cout << "ERROR MSG " << nlopt_get_errmsg(opt) << std::endl;
-
-    //auto Kx_optim = Eigen::Map<MatrixXd>(x, Nu, Nx);
-    auto Ky_optim = Kx_P * OutputUsefulSpace;
-    return SOF_Result{Kx, Ky_optim, reference_cost, ControlAlgebra::LQR_CostEval(Kx, ss, problem.Q, problem.R, problem.X0), status};
-}
-
-const SOFOpt_SQP::OptData::ClosedLoop &SOFOpt_SQP::ClosedLoopAt(OptData &data, const double *x, const bool need_gradient)
-{
-    auto &last = data.closed_loop;
-    const int Nx = data.ss.A.rows();
-    const int Nu = data.ss.B.cols();
-    const Eigen::Map<const Eigen::VectorXd> point(x, Nx * Nu);
-    const bool same_point = last.x.size() == point.size() && last.x == point;
-    if (same_point && (!need_gradient || last.gradient.size() != 0))
-        return last;
-    if (!same_point)
-    {
-        last.x.resize(0); // Nothing is valid if the decomposition throws
-        last.gradient.resize(0, 0);
-        last.A = data.ss.A - data.ss.B * Eigen::Map<const Eigen::MatrixXd>(x, Nu, Nx);
-        last.schur = ControlAlgebra::RealSchur(last.A);
-    }
-    auto [alpha, gradient] = EnergyTraceFromSchur(last.schur, last.A, data.beta, need_gradient);
-    last.alpha = alpha;
-    last.gradient = std::move(gradient);
-    last.x = point;
-    return last;
-}
-
-double SOFOpt_SQP::Fitness(unsigned n, const double *x, double *grad, void *data)
-{
-    OptData *optData = static_cast<OptData *>(data);
-
-    int Nx = optData->ss.A.rows();
-    int Nu = optData->ss.B.cols();
-
-    Eigen::Map<const Eigen::MatrixXd> Kx(x, Nu, Nx);
-
-    double J;
-    if (optData->spectral_measure == SpectralMeasure::EnergyTrace)
-    {
-        const auto &closed_loop = ClosedLoopAt(*optData, x, grad != nullptr);
-        Eigen::MatrixXd gradient;
-        J = ControlAlgebra::LQR_SoftCostEval(
-            Kx, optData->ss, optData->Q, optData->R, optData->X0, optData->sp_pars, closed_loop.schur,
-            closed_loop.alpha, &closed_loop.gradient, grad != nullptr ? &gradient : nullptr);
-        if (grad != nullptr)
-            Eigen::Map<Eigen::MatrixXd>(grad, Nu, Nx) = gradient;
-    }
-    else if (grad != nullptr)
-    {
-        auto res = ControlAlgebra::LQR_SoftCostEval<true>(
-            Kx, optData->ss, optData->Q, optData->R, optData->X0,
-            optData->sp_pars, optData->beta, optData->spectral_measure, &optData->P);
-
-        J = res.first;
-        Eigen::Map<Eigen::MatrixXd>(grad, Nu, Nx) = res.second;
-    }
-    else
-    {
-        J = ControlAlgebra::LQR_SoftCostEval<false>(
-            Kx, optData->ss, optData->Q, optData->R, optData->X0,
-            optData->sp_pars, optData->beta, optData->spectral_measure, &optData->P);
-    }
-
-    // The cost is a quadratic form with a positive semidefinite matrix. A negative value means
-    // that the shifted closed loop is at the stability limit within rounding: reject the point.
-    if (J < 0.0)
-        return std::numeric_limits<double>::infinity();
-
-    // Centering by the constant full-state LQR cost does not change the
-    // mathematical minimizer or gradient, but improves the numerical scale
-    // seen by SLSQP and its stopping/line-search tests.
-    return J - optData->reference_cost;
-}
-
-std::vector<double> SOFOpt_SQP::Constant_NullGain_Gradient(
-    const ControlAlgebra::StateSpace &ss,
-    const Eigen::MatrixXd &OutputNullSpace)
-{
-    int Nx = ss.A.rows();
-    int Nu = ss.B.cols();
-    int Nc = Nu * OutputNullSpace.cols();
-
-    std::vector<double> grad(Nx * Nc * Nu);
-    auto JacobMap = Eigen::Map<Eigen::MatrixXd>(grad.data(), Nu * Nx, Nc);
-
-    for (int i = 0; i < Nu; ++i)
-    {
-        for (int j = 0; j < OutputNullSpace.cols(); ++j)
-        {
-            Eigen::MatrixXd gradMap = Eigen::MatrixXd::Zero(Nu, Nx);
-            gradMap.row(i) = OutputNullSpace.col(j);
-            JacobMap.col(j * Nu + i) = Eigen::Map<Eigen::VectorXd>(gradMap.data(), Nu * Nx);
-        }
-    }
-
-    return grad;
-}
-
-std::vector<double> SOFOpt_SQP::Constant_Constraint_Gradient(
-    const ControlAlgebra::StateSpace &ss,
-    const Eigen::MatrixXd &OutputUsefulSpace,
-    const std::map<std::pair<int, int>, double> &constraintMap)
-{
-    int Nx = ss.A.rows();
-    int Nu = ss.B.cols();
-
-    std::vector<double> grad(Nx * Nu * constraintMap.size());
-    auto JacobMap = Eigen::Map<Eigen::MatrixXd>(grad.data(), Nu * Nx, constraintMap.size());
-
-    int i = 0;
-    for (const auto &constr_item : constraintMap)
-    {
-        const auto &c_idx = constr_item.first;
-
-        Eigen::MatrixXd gradMap = Eigen::MatrixXd::Zero(Nu, Nx);
-        gradMap.row(c_idx.first) = OutputUsefulSpace.col(c_idx.second);
-        JacobMap.col(i++) = Eigen::Map<Eigen::VectorXd>(gradMap.data(), Nu * Nx);
-    }
-
-    return grad;
+    const Eigen::Map<const MatrixXd> Kx_T(x.data(), Nu, Nx);
+    const MatrixXd Kx = Kx_T * T_inverse;
+    return {Kx, Kx_T * lifted.C_pinv, lqr_cost,
+            ControlAlgebra::LQR_CostEval(Kx, ss, problem.Q, problem.R, problem.X0), status};
 }

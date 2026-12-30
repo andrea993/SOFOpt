@@ -4,6 +4,8 @@
 #include <cmath>
 #include <complex>
 #include <stdexcept>
+#include <string>
+#include <tuple>
 #include <vector>
 
 extern "C" {
@@ -55,20 +57,12 @@ void dtrevc_(const char* side,
 
 namespace
 {
-struct RealSchurDecomposition
-{
-    MatrixXd T;
-    MatrixXd U;
-    VectorXd wr;
-    VectorXd wi;
-};
-
 int SelectStableEigenvalue(double* wr, double*)
 {
     return *wr < 0.0;
 }
 
-RealSchurDecomposition LapackRealSchur(const MatrixXd& A, const bool sort_stable, int* selected_count = nullptr)
+ControlAlgebra::SchurForm LapackRealSchur(const MatrixXd& A, const bool sort_stable, int* selected_count = nullptr)
 {
     const int n = static_cast<int>(A.rows());
     if (A.cols() != n) {
@@ -145,17 +139,10 @@ RealSchurDecomposition LapackRealSchur(const MatrixXd& A, const bool sort_stable
         *selected_count = sdim;
     }
 
-    return RealSchurDecomposition{schur_input, schur_vectors, wr, wi};
+    return {std::move(schur_input), std::move(schur_vectors), std::move(wr), std::move(wi)};
 }
 
-MatrixXd RealSchurForm(const MatrixXd& A, MatrixXd& schur_vectors)
-{
-    auto schur = LapackRealSchur(A, false);
-    schur_vectors = std::move(schur.U);
-    return schur.T;
-}
-
-std::pair<MatrixXcd, MatrixXcd> SchurLeftRightEigenvectors(const RealSchurDecomposition& schur)
+std::pair<MatrixXcd, MatrixXcd> SchurLeftRightEigenvectors(const ControlAlgebra::SchurForm& schur)
 {
     const int n = static_cast<int>(schur.T.rows());
     MatrixXd vl(n, n);
@@ -220,57 +207,40 @@ MatrixXd EigenvalueRealPartGradient(const VectorXcd& left, const VectorXcd& righ
     return (left.conjugate() * right.transpose() / denom).real();
 }
 
-} // namespace
-
-MatrixXd ControlAlgebra::Slyap(const MatrixXd &A, const MatrixXd &Q)
+// Stabilizing solution X of A^T X + X A + X B X - C = 0, from the stable subspace of [A B; C -A^T].
+MatrixXd SolveRiccati(const MatrixXd &A, const MatrixXd &B, const MatrixXd &C)
 {
     const int n = static_cast<int>(A.rows());
-    if (A.cols() != n || Q.rows() != n || Q.cols() != n) {
-        throw std::invalid_argument("Slyap requires square A and matching square Q");
+    if (A.cols() != n || B.rows() != n || B.cols() != n || C.rows() != n || C.cols() != n) {
+        throw std::invalid_argument("Riccati requires square A, B, C with matching dimensions");
     }
 
+    MatrixXd H(A.rows() + C.rows(), A.cols() + B.cols());
+    H << A, B,
+         C, -A.transpose();
+
+    int selected_count = 0;
     MatrixXd U;
-    MatrixXd T;
     try {
-        T = RealSchurForm(A, U);
+        U = LapackRealSchur(H, true, &selected_count).U;
     } catch (const std::exception& error) {
-        throw std::runtime_error(std::string("Slyap Schur failed: ") + error.what());
+        throw std::runtime_error(std::string("Riccati Schur failed: ") + error.what());
     }
-    MatrixXd Y = -U.transpose() * Q * U;
-
-    const char trana = 'N';
-    const char tranb = 'T';
-    const int isgn = 1;
-    double scale = 1.0;
-    int info = 0;
-
-    dtrsyl_(&trana,
-            &tranb,
-            &isgn,
-            &n,
-            &n,
-            T.data(),
-            &n,
-            T.data(),
-            &n,
-            Y.data(),
-            &n,
-            &scale,
-            &info);
-    if (info < 0) {
-        throw std::runtime_error("LAPACK dtrsyl received an invalid argument");
-    }
-    if (info > 1) {
-        throw std::runtime_error("LAPACK dtrsyl failed to solve Lyapunov equation");
+    if (selected_count != n) {
+        throw std::runtime_error("Riccati Schur decomposition did not isolate the stable invariant subspace");
     }
 
-    return U * (Y / scale) * U.transpose();
+    auto U_11 = U(seq(0, n - 1), seq(0, n - 1)).eval();
+    auto U_21 = U(seq(n, 2 * n - 1), seq(0, n - 1)).eval();
+
+    MatrixXd S = U_11.transpose().colPivHouseholderQr().solve(U_21.transpose()).transpose();
+    return 0.5 * (S + S.transpose());
 }
+} // namespace
 
 ControlAlgebra::SchurForm ControlAlgebra::RealSchur(const MatrixXd &A)
 {
-    auto schur = LapackRealSchur(A, false);
-    return {std::move(schur.T), std::move(schur.U), std::move(schur.wr), std::move(schur.wi)};
+    return LapackRealSchur(A, false);
 }
 
 MatrixXd ControlAlgebra::Slyap(const SchurForm &A, const double shift, const MatrixXd &Q, const bool transposed)
@@ -319,11 +289,47 @@ MatrixXd ControlAlgebra::SchurRealEigenvectors(const SchurForm &A)
     return V;
 }
 
+double ControlAlgebra::LQR_CostEval(const MatrixXd &Kx, const StateSpace &ss, const MatrixXd &Q, const MatrixXd &R, const VectorXd &X0)
+{
+    const MatrixXd Acl = ss.A - ss.B * Kx;
+    const MatrixXd Qlyap = Q + Kx.transpose() * R * Kx;
+    const MatrixXd P = Slyap(Acl.transpose(), Qlyap);
+    return (X0.transpose() * P * X0)(0, 0);
+}
+
+double ControlAlgebra::LQR_SoftCostEval(
+    const MatrixXd &Kx, const StateSpace &ss, const MatrixXd &Q, const MatrixXd &R, const VectorXd &X0,
+    const SoftPlus_Pars &sp, const double beta, const SpectralMeasure measure, MatrixXd *gradient)
+{
+    const MatrixXd Acl_raw = ss.A - ss.B * Kx;
+    const MatrixXd Qlyap = Q + Kx.transpose() * R * Kx;
+
+    double alpha;
+    MatrixXd G_alpha;
+    if (gradient != nullptr)
+        std::tie(alpha, G_alpha) = SmoothAbscissaGradient(Acl_raw, beta, measure);
+    else
+        alpha = SmoothAbscissaValue(Acl_raw, beta, measure);
+    const auto [gamma, dgamma_dalpha] = SoftPlus(alpha, sp);
+
+    const MatrixXd Acl = Acl_raw - gamma * MatrixXd::Identity(Acl_raw.rows(), Acl_raw.cols());
+    const MatrixXd P = Slyap(Acl.transpose(), Qlyap);
+    if (gradient != nullptr)
+    {
+        const MatrixXd S = Slyap(Acl, X0 * X0.transpose());
+        const double dJ_dgamma = -2.0 * (P * S).trace();
+        const MatrixXd dgamma_dK = -dgamma_dalpha * ss.B.transpose() * G_alpha;
+        *gradient = 2.0 * (R * Kx * S - ss.B.transpose() * P * S);
+        *gradient += dJ_dgamma * dgamma_dK;
+    }
+    return (X0.transpose() * P * X0)(0, 0);
+}
+
 double ControlAlgebra::LQR_SoftCostEval(
     const MatrixXd &Kx, const StateSpace &ss, const MatrixXd &Q, const MatrixXd &R, const VectorXd &X0,
     const SoftPlus_Pars &sp, const SchurForm &closed_loop, const double alpha, const MatrixXd *G_alpha, MatrixXd *gradient)
 {
-    const auto [gamma, dgamma_dalpha] = SoftPlus_eta<true>(alpha, sp);
+    const auto [gamma, dgamma_dalpha] = SoftPlus(alpha, sp);
     const MatrixXd RK = R * Kx;
     const MatrixXd P = Slyap(closed_loop, gamma, Q + Kx.transpose() * RK, true);
     if (gradient != nullptr)
@@ -336,234 +342,60 @@ double ControlAlgebra::LQR_SoftCostEval(
     return X0.dot(P * X0);
 }
 
-MatrixXd ControlAlgebra::SlyapEigen(const MatrixXd &A, const MatrixXd &Q)
+ControlAlgebra::SoftPlus_Pars ControlAlgebra::SoftPlusParsFromPoles(const MatrixXd &A, const double r, const double c)
 {
-    const auto N = A.rows();
-    EigenSolver<MatrixXd> es;
-    es.compute(A, true); // Ensure eigenvectors are computed
-
-    if (!es.info() == Success)
-    {
-        throw std::runtime_error("EigenSolver failed to compute eigenvalues and eigenvectors.");
-    }
-
-    const auto lambda = es.eigenvalues();
-    const auto U = es.eigenvectors();
-
-    const auto Uinv = U.inverse();
-    const auto W = Uinv * Q * (Uinv.transpose());
-
-    auto Z = MatrixXcd::Zero(N, N).eval();
-    for (int i = 0; i < N; ++i)
-    {
-        for (int j = 0; j < N; ++j)
-        {
-            Z(i, j) = W(i, j) / (lambda(i) + lambda(j));
-        }
-    }
-
-    return (-U * Z * U.transpose()).real();
+    const double alpha = SpectralAbscissa(A);
+    if (alpha >= 0)
+        throw std::logic_error("Cannot evaluate soft plus parameters for unstable plant");
+    return SoftPlus_Pars{-c / alpha, -r * alpha};
 }
 
-double ControlAlgebra::SpectralAbscissaSchurValue(const MatrixXd &A)
+std::pair<double, double> ControlAlgebra::SoftPlus(const double x, const SoftPlus_Pars &sp)
 {
-    RealSchurDecomposition schur;
-    try {
-        schur = LapackRealSchur(A, false);
-    } catch (const std::exception& error) {
-        throw std::runtime_error(std::string("SpectralAbscissaSchurValue failed: ") + error.what());
-    }
-    return schur.wr.maxCoeff();
+    const double z = sp.eta * (x + sp.eps);
+    const double value = z > 0.0 ? (z + std::log1p(std::exp(-z))) / sp.eta : std::log1p(std::exp(z)) / sp.eta;
+    const double derivative = z >= 0.0 ? 1.0 / (1.0 + std::exp(-z)) : std::exp(z) / (1.0 + std::exp(z));
+    return {value, derivative};
 }
 
-std::pair<double, MatrixXd> ControlAlgebra::SpectralAbscissaSchurGradient(const MatrixXd &A)
+MatrixXd ControlAlgebra::Ker(const MatrixXd &X, const double tol)
 {
-    RealSchurDecomposition schur;
-    try {
-        schur = LapackRealSchur(A, false);
-    } catch (const std::exception& error) {
-        throw std::runtime_error(std::string("SpectralAbscissaSchurGradient failed: ") + error.what());
-    }
-    Eigen::Index max_idx = 0;
-    const double alpha = schur.wr.maxCoeff(&max_idx);
-    const auto [left, right] = SchurLeftRightEigenvectors(schur);
-    return {alpha, EigenvalueRealPartGradient(left.col(max_idx), right.col(max_idx))};
+    const auto svd = X.jacobiSvd<Eigen::ComputeFullV>();
+    const auto rank = (svd.singularValues().array() > tol).count();
+    return svd.matrixV().rightCols(X.cols() - rank);
 }
 
-double ControlAlgebra::SoftSpectralAbscissaSchurValue(const MatrixXd& A, const double beta)
+double ControlAlgebra::SpectralAbscissa(const MatrixXd &A)
 {
-    /*
-        alpha_beta(A) = (1 / beta) log sum_i exp(beta Re(lambda_i(A)))
-
-        Smooth approximation of:
-
-            alpha(A) = max_i Re(lambda_i(A))
-
-        Bound:
-
-            alpha(A) <= alpha_beta(A) <= alpha(A) + log(n) / beta
-
-        Note: smooths the max, but not eigenvalue multiplicities.
-    */
-
-    if (beta <= 0.0)
-        throw std::invalid_argument("beta must be positive.");
-
-    RealSchurDecomposition schur;
-
-    try
-    {
-        // Real Schur decomposition. schur.wr contains Re(lambda_i(A)).
-        schur = LapackRealSchur(A, false);
-    }
-    catch (const std::exception& error)
-    {
-        throw std::runtime_error(
-            std::string("SoftSpectralAbscissaSchurValue failed: ") +
-            error.what()
-        );
-    }
-
-    /*
-        Stable log-sum-exp:
-
-            r_max = max_i r_i
-
-            alpha_beta =
-                r_max + (1 / beta) log sum_i exp(beta (r_i - r_max))
-
-        where r_i = Re(lambda_i(A)).
-    */
-
-    const double r_max = schur.wr.maxCoeff();
-
-    const VectorXd exp_vals =
-        (beta * (schur.wr.array() - r_max)).exp();
-
-    const double sum_exp = exp_vals.sum();
-
-    return r_max + std::log(sum_exp) / beta;
+    return LapackRealSchur(A, false).wr.maxCoeff();
 }
 
-std::pair<double, MatrixXd> ControlAlgebra::SoftSpectralAbscissaSchurGradient(const MatrixXd &A, const double beta)
+double ControlAlgebra::SoftSpectralAbscissa(const MatrixXd &A, const double beta)
 {
-    RealSchurDecomposition schur;
-    try {
-        schur = LapackRealSchur(A, false);
-    } catch (const std::exception& error) {
-        throw std::runtime_error(std::string("SoftSpectralAbscissaSchurGradient failed: ") + error.what());
-    }
-    const double max_val = schur.wr.maxCoeff();
-    const VectorXd exp_vals = (beta * (schur.wr.array() - max_val)).exp();
-    const double sum_exp = exp_vals.sum();
-    const VectorXd weights = exp_vals / sum_exp;
-    const double alpha = max_val + std::log(sum_exp) / beta;
+    const VectorXd real_parts = LapackRealSchur(A, false).wr;
+    const double largest = real_parts.maxCoeff();
+    const VectorXd terms = (beta * (real_parts.array() - largest)).exp();
+    return largest + std::log(terms.sum()) / beta;
+}
+
+std::pair<double, MatrixXd> ControlAlgebra::SoftSpectralAbscissaGradient(const MatrixXd &A, const double beta)
+{
+    const auto schur = LapackRealSchur(A, false);
+    const double largest = schur.wr.maxCoeff();
+    const VectorXd terms = (beta * (schur.wr.array() - largest)).exp();
+    const double sum = terms.sum();
+    const VectorXd weights = terms / sum;
 
     const auto [left, right] = SchurLeftRightEigenvectors(schur);
     MatrixXd gradient = MatrixXd::Zero(A.rows(), A.cols());
-    for (int i = 0; i < A.rows(); ++i) {
+    for (int i = 0; i < A.rows(); ++i)
         gradient += weights(i) * EigenvalueRealPartGradient(left.col(i), right.col(i));
-    }
-
-    return {alpha, gradient};
+    return {largest + std::log(sum) / beta, gradient};
 }
 
-MatrixXd ControlAlgebra::AREc(const MatrixXd &A, const MatrixXd &B, const MatrixXd &C)
+std::pair<MatrixXd, MatrixXd> ControlAlgebra::K_LQRc(const MatrixXd &A, const MatrixXd &B, const MatrixXd &Q, const MatrixXd &R)
 {
-    const int n = static_cast<int>(A.rows());
-    if (A.cols() != n || B.rows() != n || B.cols() != n || C.rows() != n || C.cols() != n) {
-        throw std::invalid_argument("AREc requires square A, B, C with matching dimensions");
-    }
-
-    MatrixXd H(A.rows() + C.rows(), A.cols() + B.cols());
-    H << A, B,
-         C, -A.transpose();
-
-    int selected_count = 0;
-    MatrixXd U;
-    try {
-        U = LapackRealSchur(H, true, &selected_count).U;
-    } catch (const std::exception& error) {
-        throw std::runtime_error(std::string("AREc Schur failed: ") + error.what());
-    }
-    if (selected_count != n) {
-        throw std::runtime_error("AREc Schur decomposition did not isolate the stable invariant subspace");
-    }
-
-    auto U_11 = U(seq(0, n - 1), seq(0, n - 1)).eval();
-    auto U_21 = U(seq(n, 2 * n - 1), seq(0, n - 1)).eval();
-
-    MatrixXd S = U_11.transpose().colPivHouseholderQr().solve(U_21.transpose()).transpose();
-    return 0.5 * (S + S.transpose());
-}
-
-
-MatrixXd ControlAlgebra::AREcEigen(const MatrixXd &A, const MatrixXd &B, const MatrixXd &C)
-{
-    MatrixXd H(A.rows() + C.rows(), A.cols() + B.cols());
-    H << A, B,
-         C, -A.transpose();
-
-    auto n = H.rows()/2;
-
-    auto SE = ControlAlgebra::SortEig(H);
-    auto lambda = SE.first;
-    auto V = SE.second;
-
-    auto X_IN = V(seq(0, n - 1), seq(0, n - 1));
-    auto Y_IN = V(seq(n, 2*n - 1), seq(0, n - 1));
-    
-    return (Y_IN * X_IN.inverse()).real();
-}
-
-std::pair<MatrixXd, MatrixXd> ControlAlgebra::K_LQRc(const MatrixXd &A, const MatrixXd &B, const MatrixXd &Qx, const MatrixXd &Qu)
-{
-    auto Qu_inv = Qu.inverse();
-    auto B_h = -B * Qu_inv * B.transpose();
-    auto C_h = -Qx;
-
-    auto S = AREc(A, B_h, C_h);
-    auto K = Qu_inv * B.transpose() * S;
-
-    return std::make_pair(K, S);
-}
-
-std::pair<MatrixXd, MatrixXd> ControlAlgebra::K_LQRc(const MatrixXd &A, const MatrixXd &B, const MatrixXd &Qx, const MatrixXd &Qu, const MatrixXd &Qxu)
-{
-    auto Qu_inv = Qu.inverse();
-
-    auto A_h = A - B * Qu_inv * Qxu.transpose();
-    auto B_h = -B * Qu_inv * B.transpose();
-    auto C_h = -(Qx - Qxu * Qu_inv * Qxu.transpose());
-
-    auto S = AREc(A_h, B_h, C_h);
-    auto K = Qu_inv * (B.transpose() * S + Qxu.transpose());
-
-    return std::make_pair(K, S);
-}
-
-
-std::pair<MatrixXcd, MatrixXcd> ControlAlgebra::SortEig(const MatrixXd &A) {
-    EigenSolver<MatrixXd> es(A);
-    const auto eigenvals = es.eigenvalues();
-    const auto eigenvecs = es.eigenvectors();
-    
-    const int n = eigenvals.size();
-    std::vector<std::pair<std::complex<double>, int>> eigenval_idx;
-    for (int i = 0; i < n; ++i) {
-        eigenval_idx.push_back({eigenvals(i), i});
-    }
-    
-    std::sort(eigenval_idx.begin(), eigenval_idx.end(), 
-        [](const auto& a, const auto& b) { return a.first.real() < b.first.real(); });
-    
-    MatrixXcd sorted_vals = MatrixXcd::Zero(n, 1);
-    MatrixXcd sorted_vecs = MatrixXcd::Zero(n, n);
-    
-    for (int i = 0; i < n; ++i) {
-        sorted_vals(i) = eigenval_idx[i].first;
-        sorted_vecs.col(i) = eigenvecs.col(eigenval_idx[i].second);
-    }
-    
-    return {sorted_vals, sorted_vecs};
+    const MatrixXd R_inverse = R.inverse();
+    const MatrixXd S = SolveRiccati(A, -B * R_inverse * B.transpose(), -Q);
+    return {R_inverse * B.transpose() * S, S};
 }

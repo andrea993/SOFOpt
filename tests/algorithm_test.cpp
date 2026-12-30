@@ -16,6 +16,25 @@ void Require(bool condition, const std::string& message)
         throw std::runtime_error(message);
 }
 
+const char* const kAlgorithms[] = {"slsqp", "cobyla", "auglag-lbfgs", "auglag-tnewton", "auglag-mma",
+                                  "auglag-ccsaq", "auglag-sbplx", "projected-gradient", "structured-sqp"};
+
+SOF_Problem SmallProblem()
+{
+    SOF_Problem problem;
+    problem.A = (MatrixXd(3, 3) << 0.0, 1.0, 0.0, 0.5, -0.4, 1.0, 0.0, 0.0, -2.0).finished();
+    problem.B = (MatrixXd(3, 1) << 0.0, 1.0, 0.5).finished();
+    problem.C = (MatrixXd(2, 3) << 1.0, 0.0, 0.0, 0.0, 1.0, 0.0).finished();
+    problem.Q = MatrixXd::Identity(3, 3);
+    problem.R = MatrixXd::Identity(1, 1);
+    problem.X0 = VectorXd::Ones(3);
+    problem.ConstraintGain = Eigen::Matrix<bool, Eigen::Dynamic, Eigen::Dynamic>::Constant(1, 2, false);
+    problem.ConstraintGainValues = MatrixXd::Zero(1, 2);
+    problem.beta = 1000.0;
+    problem.max_time = 5.0;
+    return problem;
+}
+
 // min |x - p|^2 on the plane sum(x) = 1 inside the unit ball, from an infeasible start.
 void TestProjectedGradientOnKnownSolution()
 {
@@ -37,18 +56,7 @@ void TestProjectedGradientOnKnownSolution()
 
 void TestSolver()
 {
-    SOF_Problem problem;
-    problem.A = (MatrixXd(3, 3) << 0.0, 1.0, 0.0, 0.5, -0.4, 1.0, 0.0, 0.0, -2.0).finished();
-    problem.B = (MatrixXd(3, 1) << 0.0, 1.0, 0.5).finished();
-    problem.C = (MatrixXd(2, 3) << 1.0, 0.0, 0.0, 0.0, 1.0, 0.0).finished();
-    problem.Q = MatrixXd::Identity(3, 3);
-    problem.R = MatrixXd::Identity(1, 1);
-    problem.X0 = VectorXd::Ones(3);
-    problem.ConstraintGain = Eigen::Matrix<bool, Eigen::Dynamic, Eigen::Dynamic>::Constant(1, 2, false);
-    problem.ConstraintGainValues = MatrixXd::Zero(1, 2);
-    problem.spectral_measure = SpectralMeasure::EnergyTrace;
-    problem.beta = 1000.0;
-    problem.max_time = 5.0;
+    SOF_Problem problem = SmallProblem();
 
     std::string failures;
     for (bool fixed_entry : {false, true}) {
@@ -56,15 +64,14 @@ void TestSolver()
         problem.ConstraintGainValues(0, 1) = fixed_entry ? 1.0 : 0.0;
         problem.algorithm = OptimizationAlgorithm::Slsqp;
         const double reference = SolveOutputFeedback(problem).optim_cost;
-        for (const char* name : {"slsqp", "cobyla", "auglag-lbfgs", "auglag-tnewton", "auglag-mma",
-                                 "auglag-ccsaq", "auglag-sbplx", "projected-gradient", "structured-sqp"}) {
+        for (const char* name : kAlgorithms) {
             problem.algorithm = OptimizationAlgorithmFromName(name);
             const auto result = SolveOutputFeedback(problem);
             const MatrixXd Kx = result.Ky * problem.C;
             const double cost = ControlAlgebra::LQR_CostEval(
-                Kx, ControlAlgebra::StateSpace{problem.A, problem.B, problem.C, MatrixXd::Zero(2, 1)}, problem.Q, problem.R, problem.X0);
+                Kx, ControlAlgebra::StateSpace{problem.A, problem.B, problem.C}, problem.Q, problem.R, problem.X0);
             std::cout << name << ": cost " << cost << " (slsqp " << reference << "), " << result.result << '\n';
-            if (ControlAlgebra::SpectralAbscissaSchurValue(problem.A - problem.B * Kx) >= 0.0)
+            if (ControlAlgebra::SpectralAbscissa(problem.A - problem.B * Kx) >= 0.0)
                 failures += std::string(name) + ": unstable\n";
             if (fixed_entry && std::abs(result.Ky(0, 1) - 1.0) > 1e-4)
                 failures += std::string(name) + ": fixed entry not respected\n";
@@ -79,17 +86,7 @@ void TestSolver()
 // program with every algorithm, and prescribed entries respected exactly.
 void TestOutputGainVariables()
 {
-    SOF_Problem problem;
-    problem.A = (MatrixXd(3, 3) << 0.0, 1.0, 0.0, 0.5, -0.4, 1.0, 0.0, 0.0, -2.0).finished();
-    problem.B = (MatrixXd(3, 1) << 0.0, 1.0, 0.5).finished();
-    problem.C = (MatrixXd(2, 3) << 1.0, 0.0, 0.0, 0.0, 1.0, 0.0).finished();
-    problem.Q = MatrixXd::Identity(3, 3);
-    problem.R = MatrixXd::Identity(1, 1);
-    problem.X0 = VectorXd::Ones(3);
-    problem.ConstraintGain = Eigen::Matrix<bool, Eigen::Dynamic, Eigen::Dynamic>::Constant(1, 2, false);
-    problem.ConstraintGainValues = MatrixXd::Zero(1, 2);
-    problem.beta = 1000.0;
-    problem.max_time = 5.0;
+    SOF_Problem problem = SmallProblem();
 
     std::string failures;
     for (const bool precond : {false, true}) {
@@ -101,8 +98,7 @@ void TestOutputGainVariables()
             problem.output_gain_variables = false;
             const auto lifted = SolveOutputFeedback(problem);
             problem.output_gain_variables = true;
-            for (const char* name : {"slsqp", "cobyla", "auglag-lbfgs", "auglag-tnewton", "auglag-mma",
-                                     "auglag-ccsaq", "auglag-sbplx", "projected-gradient", "structured-sqp"}) {
+            for (const char* name : kAlgorithms) {
                 problem.algorithm = OptimizationAlgorithmFromName(name);
                 const auto result = SolveOutputFeedback(problem);
                 if (!(std::abs(result.optim_cost / lifted.optim_cost - 1.0) < 1e-5))

@@ -20,7 +20,7 @@
     AuglagSbplx         Augmented Lagrangian with derivative-free Subplex.
     ProjectedGradient   Constrained gradient descent, see ProjectedGradient.hpp.
 
-    All but StructuredSqp and Slsqp are experimental.
+    StructuredSqp is the recommended one; the others are meant for comparison.
 */
 enum class OptimizationAlgorithm
 {

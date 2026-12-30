@@ -89,29 +89,18 @@ void TestCAbi()
     const bool constraint_gain = false;
     const double constraint_value = 0.0;
 
-    OptimOutput_C result = Optim_KxOut_WithKx0_C(
-        &a, 1, 1, &b, 1, 1, &c_matrix, 1, 1,
-        &q, 1, 1, &r_matrix, 1, 1, &x0, 1,
-        &kx0, 1, 1, &constraint_gain, 1, 1, &constraint_value, 1, 1,
-        false, 1e-6, 100.0, 1e-5, 500.0);
-
-    Require(result.Kx != nullptr && result.Ky != nullptr,
-            std::string("The C ABI returned an error: ") + result.result);
-    Require(std::abs(result.init_cost - (1.0 + std::sqrt(2.0))) < 1e-9,
-            "The C ABI changed the LQR reference cost");
-    std::free(result.Kx);
-    std::free(result.Ky);
-
     for (const char* measure : {"energytrace", "logsumexp", "unknown"}) {
-        const auto selected = Optim_KxOut_WithMeasure_C(
+        const auto output = SOFOpt_Solve_C(
             &a, 1, 1, &b, 1, 1, &c_matrix, 1, 1,
             &q, 1, 1, &r_matrix, 1, 1, &x0, 1,
             &kx0, 1, 1, &constraint_gain, 1, 1, &constraint_value, 1, 1,
             false, 1e-6, 0.0, 1e-5, 500.0, measure);
-        Require((selected.Kx != nullptr) == (std::string(measure) != "unknown"),
-                std::string("Unexpected C ABI result for ") + measure + ": " + selected.result);
-        std::free(selected.Kx);
-        std::free(selected.Ky);
+        Require((output.Kx != nullptr && output.Ky != nullptr) == (std::string(measure) != "unknown"),
+                std::string("Unexpected C ABI result for ") + measure + ": " + output.result);
+        Require(output.Kx == nullptr || std::abs(output.init_cost - (1.0 + std::sqrt(2.0))) < 1e-9,
+                "The C ABI changed the LQR reference cost");
+        std::free(output.Kx);
+        std::free(output.Ky);
     }
 }
 
@@ -178,7 +167,7 @@ void TestBinaryProtocol()
     }
     Require(unknown_rejected, "An unknown spectral measure was accepted");
 
-    for (const auto magic : {kLegacyRequestMagicV1, kLegacyRequestMagicV2, kLegacyRequestMagicV3, 0U}) {
+    for (const auto magic : {0x3142464fU, 0x3342464fU, 0U}) {
         std::istringstream old_request(MakeScalarRequest(magic, false), std::ios::binary);
         bool rejected = false;
         try {

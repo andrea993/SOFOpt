@@ -103,17 +103,13 @@ namespace SOFOpt_ExecProtocol
 SOF_Problem ReadProblem(std::istream& input)
 {
     const auto magic = ReadScalar<std::uint32_t>(input);
-    if (magic == kLegacyRequestMagicV1 || magic == kLegacyRequestMagicV2 ||
-        magic == kLegacyRequestMagicV3) {
-        // Older gateways write the whole request before reading the response:
-        // consume it, so that they receive this error and not a broken pipe.
+    if (magic != kRequestMagic) {
+        // Clients write the whole request before reading the response: consume it,
+        // so that they receive this error and not a broken pipe.
         input.ignore(std::numeric_limits<std::streamsize>::max());
         throw std::runtime_error(
-            "Incompatible solver request version: the client and solver_exec "
-            "come from different SOFOpt versions. Rebuild both from the same version");
-    }
-    if (magic != kRequestMagic) {
-        throw std::runtime_error("Invalid solver request header");
+            "Invalid solver request header: the client and solver_exec must "
+            "come from the same SOFOpt version. Rebuild both");
     }
 
     const auto a_rows = ReadScalar<std::int32_t>(input);

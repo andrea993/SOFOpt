@@ -1,5 +1,4 @@
-#ifndef SOF_PROBLEM
-#define SOF_PROBLEM
+#pragma once
 
 #include <Eigen/Dense>
 #include <string>
@@ -7,10 +6,6 @@
 #include "OptimizationAlgorithm.hpp"
 #include "SpectralMeasure.hpp"
 
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 struct SOF_Problem
 {
     Eigen::MatrixXd A;
@@ -26,8 +21,8 @@ struct SOF_Problem
     bool use_P_precond = true;
     double rho_alpha = 1e-6;
     double beta = 0.0; // Accuracy of the soft spectral abscissa, 0 = default of the measure
-    double r = 1e-5; //Softplus cost
-    double c = 500; //Softplus cost
+    double r = 1e-5; // Offset of the softplus shift, relative to the LQR spectral abscissa
+    double c = 500; // Sharpness of the softplus shift, relative to the same abscissa
     SpectralMeasure spectral_measure = SpectralMeasure::EnergyTrace;
     OptimizationAlgorithm algorithm = OptimizationAlgorithm::StructuredSqp;
     double max_time = 0.0; // Seconds, 0 = no limit
@@ -45,10 +40,3 @@ struct SOF_Result
     double optim_cost;
     std::string result;
 };
-
-
-#ifdef __cplusplus
-}
-#endif
-
-#endif
