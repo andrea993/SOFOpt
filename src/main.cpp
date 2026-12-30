@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 
@@ -19,7 +20,14 @@ int main()
     SOFOpt_ExecProtocol::SolverResponse response;
 
     try {
-        const auto problem = SOFOpt_ExecProtocol::ReadProblem(std::cin);
+        auto problem = SOFOpt_ExecProtocol::ReadProblem(std::cin);
+        // Experimental: replace the spectral measure of the request, or select the algorithm and the time limit.
+        if (const char* measure = std::getenv("SOFOPT_SPECTRAL_MEASURE"))
+            problem.spectral_measure = SpectralMeasureFromName(measure);
+        if (const char* algorithm = std::getenv("SOFOPT_ALGORITHM"))
+            problem.algorithm = OptimizationAlgorithmFromName(algorithm);
+        if (const char* max_time = std::getenv("SOFOPT_MAX_TIME"))
+            problem.max_time = std::atof(max_time);
         response.status = SOFOpt_ExecProtocol::kSuccess;
         response.result = SolveOutputFeedback(problem);
         response.message = response.result.result;

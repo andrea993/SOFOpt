@@ -23,7 +23,8 @@ OptimOutput_C Optim_KxOut_Impl(
     const double* ConstraintGainValues, int ConstraintGainValues_rows, int ConstraintGainValues_cols,
     bool use_P_precond,
     double rho_alpha, double beta, double r, double c,
-    const double* Kx0, int Kx0_rows, int Kx0_cols
+    const double* Kx0, int Kx0_rows, int Kx0_cols,
+    const char* spectral_measure
 )
 {
     OptimOutput_C result{};
@@ -40,7 +41,7 @@ OptimOutput_C Optim_KxOut_Impl(
 #endif
 
         // Input validation
-    if (!A || !B || !C || !Q || !R || !X0 || !ConstraintGain || !ConstraintGainValues) {
+    if (!A || !B || !C || !Q || !R || !X0 || !ConstraintGain || !ConstraintGainValues || !spectral_measure) {
         throw std::invalid_argument("Null pointer passed as argument");
     }
 
@@ -76,8 +77,8 @@ OptimOutput_C Optim_KxOut_Impl(
     if (!std::isfinite(rho_alpha) || rho_alpha < 0.0) {
         throw std::invalid_argument("rho_alpha must be a non-negative finite scalar");
     }
-    if (!std::isfinite(beta) || beta <= 0.0) {
-        throw std::invalid_argument("beta must be a positive finite scalar");
+    if (!std::isfinite(beta) || beta < 0.0) {
+        throw std::invalid_argument("beta must be a positive finite scalar, or 0 for the default");
     }
     if (!std::isfinite(r) || r < 0.0) {
         throw std::invalid_argument("r must be a non-negative finite scalar");
@@ -136,6 +137,7 @@ OptimOutput_C Optim_KxOut_Impl(
     problem.beta = beta;
     problem.r = r;
     problem.c = c;
+    problem.spectral_measure = SpectralMeasureFromName(spectral_measure);
 
     auto sol = SolveOutputFeedback(problem);
        
@@ -198,7 +200,7 @@ OptimOutput_C Optim_KxOut_C(
         Q, Q_rows, Q_cols, R, R_rows, R_cols, X0, X0_size,
         ConstraintGain, ConstraintGain_rows, ConstraintGain_cols,
         ConstraintGainValues, ConstraintGainValues_rows, ConstraintGainValues_cols,
-        use_P_precond, rho_alpha, beta, r, c, nullptr, 0, 0);
+        use_P_precond, rho_alpha, beta, r, c, nullptr, 0, 0, "logsumexp");
 }
 
 OptimOutput_C Optim_KxOut_WithKx0_C(
@@ -219,5 +221,27 @@ OptimOutput_C Optim_KxOut_WithKx0_C(
         Q, Q_rows, Q_cols, R, R_rows, R_cols, X0, X0_size,
         ConstraintGain, ConstraintGain_rows, ConstraintGain_cols,
         ConstraintGainValues, ConstraintGainValues_rows, ConstraintGainValues_cols,
-        use_P_precond, rho_alpha, beta, r, c, Kx0, Kx0_rows, Kx0_cols);
+        use_P_precond, rho_alpha, beta, r, c, Kx0, Kx0_rows, Kx0_cols, "logsumexp");
+}
+
+OptimOutput_C Optim_KxOut_WithMeasure_C(
+    const double* A, int A_rows, int A_cols,
+    const double* B, int B_rows, int B_cols,
+    const double* C, int C_rows, int C_cols,
+    const double* Q, int Q_rows, int Q_cols,
+    const double* R, int R_rows, int R_cols,
+    const double* X0, int X0_size,
+    const double* Kx0, int Kx0_rows, int Kx0_cols,
+    const bool* ConstraintGain, int ConstraintGain_rows, int ConstraintGain_cols,
+    const double* ConstraintGainValues, int ConstraintGainValues_rows, int ConstraintGainValues_cols,
+    bool use_P_precond,
+    double rho_alpha, double beta, double r, double c,
+    const char* spectral_measure)
+{
+    return Optim_KxOut_Impl(
+        A, A_rows, A_cols, B, B_rows, B_cols, C, C_rows, C_cols,
+        Q, Q_rows, Q_cols, R, R_rows, R_cols, X0, X0_size,
+        ConstraintGain, ConstraintGain_rows, ConstraintGain_cols,
+        ConstraintGainValues, ConstraintGainValues_rows, ConstraintGainValues_cols,
+        use_P_precond, rho_alpha, beta, r, c, Kx0, Kx0_rows, Kx0_cols, spectral_measure);
 }

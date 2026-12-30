@@ -4,6 +4,11 @@
 #include <Eigen/Eigenvalues>
 #include <Eigen/SVD>
 
+#include <tuple>
+#include <utility>
+
+#include "SpectralMeasure.hpp"
+
 using namespace Eigen;
 
 class ControlAlgebra
@@ -31,6 +36,25 @@ public:
     static MatrixXd SlyapEigen(const MatrixXd &A, const MatrixXd &Q);
 
     static MatrixXd Slyap(const MatrixXd &A, const MatrixXd &Q);
+
+    // A = U T U^T with T quasi upper triangular and eigenvalues wr + i wi.
+    struct SchurForm
+    {
+        MatrixXd T;
+        MatrixXd U;
+        VectorXd wr;
+        VectorXd wi;
+    };
+    static SchurForm RealSchur(const MatrixXd &A);
+
+    // Solve F X + X F^T + Q = 0, or F^T X + X F + Q = 0 when transposed, with
+    // F = A - shift I and A given by its Schur form.
+    static MatrixXd Slyap(const SchurForm &A, double shift, const MatrixXd &Q, bool transposed);
+
+    // V with A V = V D, D block diagonal: one column for a real eigenvalue, the real
+    // and imaginary parts of the eigenvector for a complex pair. Unit norm columns,
+    // expressed in the Schur basis.
+    static MatrixXd SchurRealEigenvectors(const SchurForm &A);
 
     static double SpectralAbscissaSchurValue(const Eigen::MatrixXd &A);
     static std::pair<double, Eigen::MatrixXd> SpectralAbscissaSchurGradient(const Eigen::MatrixXd &A);
@@ -107,14 +131,16 @@ public:
         const Eigen::MatrixXd &R,
         const Eigen::VectorXd &X0,
         const SoftPlus_Pars &sp,
-        const double beta)
+        const double beta,
+        const SpectralMeasure measure = SpectralMeasure::LogSumExp,
+        Eigen::MatrixXd *P_out = nullptr)
     {
         Eigen::MatrixXd Acl_raw = ss.A - ss.B * Kx;
         Eigen::MatrixXd Qlyap = Q + Kx.transpose() * R * Kx;
 
         if constexpr (!evalGradient)
         {
-            auto alpha = SoftSpectralAbscissa<false>(Acl_raw, beta);
+            auto alpha = SmoothAbscissaValue(Acl_raw, beta, measure);
             auto gamma = SoftPlus_eta<false>(alpha, sp);
 
             Eigen::MatrixXd Acl =
@@ -122,18 +148,32 @@ public:
 
             Eigen::MatrixXd P = Slyap(Acl.transpose(), Qlyap);
 
+            if (P_out != nullptr)
+                *P_out = P;
+
             double J = (X0.transpose() * P * X0)(0, 0);
             return J;
         }
         else
         {
-            auto [alpha, G_alpha] = SoftSpectralAbscissa<true>(Acl_raw, beta);
+            // TracePowers computes its gradient after P, to reuse it.
+            const bool gradient_needs_P = measure == SpectralMeasure::TracePowers;
+            double alpha;
+            Eigen::MatrixXd G_alpha;
+            if (gradient_needs_P)
+                alpha = SmoothAbscissaValue(Acl_raw, beta, measure);
+            else
+                std::tie(alpha, G_alpha) = SmoothAbscissaGradient(Acl_raw, beta, measure);
             auto [gamma, dgamma_dalpha] = SoftPlus_eta<true>(alpha, sp);
 
             Eigen::MatrixXd Acl =
                 Acl_raw - gamma * Eigen::MatrixXd::Identity(Acl_raw.rows(), Acl_raw.cols());
 
             Eigen::MatrixXd P = Slyap(Acl.transpose(), Qlyap);
+            if (gradient_needs_P)
+                G_alpha = SmoothAbscissaGradient(Acl_raw, beta, measure, &P).second;
+            if (P_out != nullptr)
+                *P_out = P;
 
             double J = (X0.transpose() * P * X0)(0, 0);
 
@@ -153,6 +193,13 @@ public:
             return std::pair{J, G_J};
         }
     }
+
+    // Same cost, with the closed-loop Schur form, the measure alpha and, when the
+    // gradient is requested, its gradient G_alpha already available.
+    static double LQR_SoftCostEval(
+        const Eigen::MatrixXd &Kx, const StateSpace &ss, const Eigen::MatrixXd &Q, const Eigen::MatrixXd &R,
+        const Eigen::VectorXd &X0, const SoftPlus_Pars &sp, const SchurForm &closed_loop, const double alpha,
+        const Eigen::MatrixXd *G_alpha, Eigen::MatrixXd *gradient);
 
     template <bool evalGradient = false>
     static auto SpectralAbscissa(const Eigen::MatrixXd &A)
@@ -208,3 +255,7 @@ public:
         }
     }
 };
+
+// Energy-trace measure of A = U T U^T, see SpectralMeasure.hpp. The Schur form can be
+// shared with the Lyapunov equations of the cost.
+std::pair<double, MatrixXd> EnergyTraceFromSchur(const ControlAlgebra::SchurForm &schur, const MatrixXd &A, double beta, bool eval_gradient);

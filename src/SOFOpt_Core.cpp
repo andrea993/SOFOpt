@@ -50,8 +50,8 @@ SOF_Result SolveOutputFeedback(const SOF_Problem& problem)
     if (!std::isfinite(problem.rho_alpha) || problem.rho_alpha < 0.0) {
         throw std::invalid_argument("rho_alpha must be a non-negative finite scalar");
     }
-    if (!std::isfinite(problem.beta) || problem.beta <= 0.0) {
-        throw std::invalid_argument("beta must be a positive finite scalar");
+    if (!std::isfinite(problem.beta) || problem.beta < 0.0) {
+        throw std::invalid_argument("beta must be a positive finite scalar, or 0 for the default");
     }
     if (!std::isfinite(problem.r) || problem.r < 0.0) {
         throw std::invalid_argument("r must be a non-negative finite scalar");
@@ -60,5 +60,14 @@ SOF_Result SolveOutputFeedback(const SOF_Problem& problem)
         throw std::invalid_argument("c must be a positive finite scalar");
     }
 
+    if (!std::isfinite(problem.max_time) || problem.max_time < 0.0) {
+        throw std::invalid_argument("max_time must be a non-negative finite scalar");
+    }
+
+    if (problem.beta == 0.0) {
+        SOF_Problem resolved = problem;
+        resolved.beta = DefaultBeta(problem.spectral_measure);
+        return SOFOpt_SQP::Optim_KxOut(resolved);
+    }
     return SOFOpt_SQP::Optim_KxOut(problem);
 }

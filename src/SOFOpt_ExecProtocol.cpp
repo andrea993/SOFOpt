@@ -103,7 +103,8 @@ namespace SOFOpt_ExecProtocol
 SOF_Problem ReadProblem(std::istream& input)
 {
     const auto magic = ReadScalar<std::uint32_t>(input);
-    if (magic == kLegacyRequestMagicV1 || magic == kLegacyRequestMagicV2) {
+    if (magic == kLegacyRequestMagicV1 || magic == kLegacyRequestMagicV2 ||
+        magic == kLegacyRequestMagicV3) {
         // Older gateways write the whole request before reading the response:
         // consume it, so that they receive this error and not a broken pipe.
         input.ignore(std::numeric_limits<std::streamsize>::max());
@@ -135,6 +136,7 @@ SOF_Problem ReadProblem(std::istream& input)
     const auto beta = ReadScalar<double>(input);
     const auto r = ReadScalar<double>(input);
     const auto c = ReadScalar<double>(input);
+    const auto spectral_measure = ReadScalar<std::int32_t>(input);
 
     SOF_Problem problem;
     problem.A = ReadDoubleMatrix(input, a_rows, a_cols);
@@ -153,6 +155,11 @@ SOF_Problem ReadProblem(std::istream& input)
     problem.beta = beta;
     problem.r = r;
     problem.c = c;
+    switch (spectral_measure) {
+    case kMeasureLogSumExp: problem.spectral_measure = SpectralMeasure::LogSumExp; break;
+    case kMeasureEnergyTrace: problem.spectral_measure = SpectralMeasure::EnergyTrace; break;
+    default: throw std::runtime_error("Unknown spectral measure in solver input");
+    }
     return problem;
 }
 

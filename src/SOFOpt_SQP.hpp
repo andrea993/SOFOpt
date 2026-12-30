@@ -32,7 +32,26 @@ public:
         ControlAlgebra::SoftPlus_Pars sp_pars;
         double s_alpha_max;
         double beta = 100.0; // Softmax spectral absicssa
+        SpectralMeasure spectral_measure = SpectralMeasure::LogSumExp;
+        Eigen::MatrixXd P; // Last Lyapunov solution computed by the cost
+
+        // Closed loop at the last gain evaluated with the energy trace: the cost and
+        // the spectral constraint are evaluated at the same points.
+        struct ClosedLoop
+        {
+            Eigen::VectorXd x;
+            Eigen::MatrixXd A;
+            ControlAlgebra::SchurForm schur;
+            double alpha = 0.0;
+            Eigen::MatrixXd gradient; // Empty until requested
+        } closed_loop;
+
+        // Affine equality constraints E^T x = e: null gains, then fixed Ky entries.
+        Eigen::MatrixXd E;
+        Eigen::VectorXd e;
     };
+
+    static const OptData::ClosedLoop &ClosedLoopAt(OptData &data, const double *x, bool need_gradient);
 
     static SOF_Result Optim_KxOut(const SOF_Problem& problem);
 

@@ -267,6 +267,75 @@ MatrixXd ControlAlgebra::Slyap(const MatrixXd &A, const MatrixXd &Q)
     return U * (Y / scale) * U.transpose();
 }
 
+ControlAlgebra::SchurForm ControlAlgebra::RealSchur(const MatrixXd &A)
+{
+    auto schur = LapackRealSchur(A, false);
+    return {std::move(schur.T), std::move(schur.U), std::move(schur.wr), std::move(schur.wi)};
+}
+
+MatrixXd ControlAlgebra::Slyap(const SchurForm &A, const double shift, const MatrixXd &Q, const bool transposed)
+{
+    const int n = static_cast<int>(A.T.rows());
+    if (Q.rows() != n || Q.cols() != n) {
+        throw std::invalid_argument("Slyap requires square A and matching square Q");
+    }
+    MatrixXd T = A.T;
+    T.diagonal().array() -= shift;
+    MatrixXd Y = -A.U.transpose() * Q * A.U;
+
+    const char trana = transposed ? 'T' : 'N';
+    const char tranb = transposed ? 'N' : 'T';
+    const int isgn = 1;
+    double scale = 1.0;
+    int info = 0;
+    dtrsyl_(&trana, &tranb, &isgn, &n, &n, T.data(), &n, T.data(), &n, Y.data(), &n, &scale, &info);
+    if (info != 0 && info != 1) {
+        throw std::runtime_error("LAPACK dtrsyl failed to solve Lyapunov equation");
+    }
+    return A.U * (Y / scale) * A.U.transpose();
+}
+
+MatrixXd ControlAlgebra::SchurRealEigenvectors(const SchurForm &A)
+{
+    const int n = static_cast<int>(A.T.rows());
+    MatrixXd V = MatrixXd::Zero(n, n);
+    std::vector<int> select(std::max(1, n), 0);
+    std::vector<double> work(static_cast<std::size_t>(3 * std::max(1, n)));
+    const char side = 'R';
+    const char howmny = 'A';
+    const int one = 1;
+    double unused = 0.0;
+    int m = 0;
+    int info = 0;
+    dtrevc_(&side, &howmny, select.data(), &n, A.T.data(), &n, &unused, &one, V.data(), &n, &n, &m, work.data(), &info);
+    if (info != 0) {
+        throw std::runtime_error("LAPACK dtrevc failed to compute Schur eigenvectors, info=" + std::to_string(info));
+    }
+    for (int i = 0; i < n; ++i) {
+        const int size = A.wi(i) == 0.0 ? 1 : 2;
+        V.middleCols(i, size) /= V.middleCols(i, size).norm();
+        i += size - 1;
+    }
+    return V;
+}
+
+double ControlAlgebra::LQR_SoftCostEval(
+    const MatrixXd &Kx, const StateSpace &ss, const MatrixXd &Q, const MatrixXd &R, const VectorXd &X0,
+    const SoftPlus_Pars &sp, const SchurForm &closed_loop, const double alpha, const MatrixXd *G_alpha, MatrixXd *gradient)
+{
+    const auto [gamma, dgamma_dalpha] = SoftPlus_eta<true>(alpha, sp);
+    const MatrixXd RK = R * Kx;
+    const MatrixXd P = Slyap(closed_loop, gamma, Q + Kx.transpose() * RK, true);
+    if (gradient != nullptr)
+    {
+        const MatrixXd S = Slyap(closed_loop, gamma, X0 * X0.transpose(), false);
+        const double dJ_dgamma = -2.0 * P.cwiseProduct(S).sum();
+        *gradient = 2.0 * (RK - ss.B.transpose() * P) * S;
+        *gradient -= (dJ_dgamma * dgamma_dalpha) * (ss.B.transpose() * *G_alpha);
+    }
+    return X0.dot(P * X0);
+}
+
 MatrixXd ControlAlgebra::SlyapEigen(const MatrixXd &A, const MatrixXd &Q)
 {
     const auto N = A.rows();

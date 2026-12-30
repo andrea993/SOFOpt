@@ -34,6 +34,10 @@ endif()
 
 set(OF_SOURCES
     src/ControlAlgebra.cpp
+    src/SpectralMeasure.cpp
+    src/OptimizationAlgorithm.cpp
+    src/ProjectedGradient.cpp
+    src/StructuredSqp.cpp
     src/SOFOpt_SQP.cpp
     src/SOFOpt_LibItf.cpp
     src/SOFOpt_Core.cpp
@@ -42,6 +46,10 @@ set(OF_SOURCES
 
 set(OF_HEADERS
     src/ControlAlgebra.hpp
+    src/SpectralMeasure.hpp
+    src/OptimizationAlgorithm.hpp
+    src/ProjectedGradient.hpp
+    src/StructuredSqp.hpp
     src/SOFOpt_SQP.hpp
     src/SOF_Problem.h
     src/SOFOpt_LibItf.h
@@ -214,4 +222,20 @@ if(BUILD_TESTING)
     target_include_directories(SOFOpt_CustomInitialGainTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(SOFOpt_CustomInitialGainTest PRIVATE SOFOpt_Objects)
     add_test(NAME custom_initial_gain COMMAND SOFOpt_CustomInitialGainTest)
+
+    add_executable(SOFOpt_SpectralMeasureTest
+        tests/spectral_measure_test.cpp
+        $<TARGET_OBJECTS:SOFOpt_Objects>
+    )
+    target_include_directories(SOFOpt_SpectralMeasureTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(SOFOpt_SpectralMeasureTest PRIVATE SOFOpt_Objects)
+    add_test(NAME spectral_measure COMMAND SOFOpt_SpectralMeasureTest)
+
+    add_executable(SOFOpt_AlgorithmTest
+        tests/algorithm_test.cpp
+        $<TARGET_OBJECTS:SOFOpt_Objects>
+    )
+    target_include_directories(SOFOpt_AlgorithmTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(SOFOpt_AlgorithmTest PRIVATE SOFOpt_Objects)
+    add_test(NAME algorithm COMMAND SOFOpt_AlgorithmTest)
 endif()

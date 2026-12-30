@@ -38,6 +38,7 @@ SOF_Result SolveOutputFeedback(const SOF_Problem& problem);
 - Static output-feedback synthesis for continuous-time LTI systems.
 - Optional fixed-value constraints for selected entries of `Ky`.
 - LQR-based or caller-provided `Kx0` initialization.
+- Smooth spectral-abscissa bounds: energy trace (default) or LogSumExp.
 - SQP optimization through NLopt's `NLOPT_LD_SLSQP` backend.
 - Eigen-based dense matrix API.
 - Optional Riccati-solution preconditioning for improved numerical conditioning.
@@ -61,6 +62,7 @@ SOF_Result SolveOutputFeedback(const SOF_Problem& problem);
     |-- SOF_Problem.h              # Public problem/result structs
     |-- SOFOpt_Core.hpp/.cpp       # Main C++ API and input validation
     |-- SOFOpt_SQP.hpp/.cpp        # SQP optimizer implementation
+    |-- StructuredSqp.hpp/.cpp     # SQP iteration that exploits the affine constraints
     |-- ControlAlgebra.hpp/.cpp    # Riccati, Lyapunov, spectral utilities
     |-- SOFOpt_LibItf.h/.cpp       # C ABI wrapper
     |-- SOFOpt_ExecProtocol.hpp/.cpp
@@ -197,7 +199,6 @@ int main()
 
     problem.use_P_precond = true;
     problem.rho_alpha = 1e-6;
-    problem.beta = 100.0;
     problem.r = 1e-5;
     problem.c = 500.0;
 
@@ -232,11 +233,24 @@ struct SOF_Problem
     Eigen::MatrixXd Kx0;
     bool use_P_precond = true;
     double rho_alpha = 1e-6;
-    double beta = 100.0;
+    double beta = 0.0; // 0 = default of the measure
     double r = 1e-5;
     double c = 500;
+    SpectralMeasure spectral_measure = SpectralMeasure::EnergyTrace;
+    OptimizationAlgorithm algorithm = OptimizationAlgorithm::StructuredSqp;
+    double max_time = 0.0; // Seconds, 0 = no limit
 };
 ```
+
+### Algorithm
+
+`algorithm` defaults to `StructuredSqp`, which performs the iteration of SLSQP but
+solves the quadratic subproblem in closed form in the null space of the affine
+constraints, instead of as a dense least-squares problem: the cost per iteration
+drops from `O((Nx*Nu)^3)` to `O((Nx*Nu)^2)`, which matters for the larger models.
+`Slsqp` selects the NLopt implementation; with `solver_exec`, set
+`SOFOPT_ALGORITHM=slsqp`. The other algorithms listed in
+`src/OptimizationAlgorithm.hpp` are experimental.
 
 ### Required Dimensions
 
@@ -306,13 +320,23 @@ that must remain zero.
 | --- | ---: | --- | --- |
 | `use_P_precond` | `true` | boolean | Enables coordinate preconditioning using the Riccati solution. |
 | `rho_alpha` | `1e-6` | finite, `>= 0` | Scales the soft spectral-abscissa stability bound. |
-| `beta` | `100.0` | finite, `> 0` | Softmax sharpness for the soft spectral abscissa. Larger values approximate the max more tightly. |
+| `spectral_measure` | `EnergyTrace` | `EnergyTrace` or `LogSumExp` | Smooth upper bound of the spectral abscissa. |
+| `beta` | `0` | finite, `>= 0` | Accuracy of the smooth bound: larger is tighter. `0` selects `1e4` for `EnergyTrace` and `100` for `LogSumExp`. |
 | `r` | `1e-5` | finite, `>= 0` | Softplus cost parameter. |
 | `c` | `500.0` | finite, `> 0` | Softplus cost parameter. |
 
 The optimizer builds a closed-loop LQR reference, computes a soft
 spectral-abscissa bound from that reference, and constrains the optimized
 controller relative to that bound.
+
+`EnergyTrace` is the unique `sigma > alpha(A)` such that the integral of
+`tr(exp((A - sigma I) t))^2` over `t >= 0` equals `beta`. It is analytic for every
+matrix, while `LogSumExp` is not differentiable where eigenvalues coalesce. Its
+distance from the true abscissa is at most `Nx^2 / (2 beta)`, against
+`log(Nx) / beta` for `LogSumExp`: a value of `beta` tuned for one measure must not
+be used with the other. Its gradient costs `O(Nx^4)` instead of `O(Nx^3)`.
+With `EnergyTrace` the bound is `rho_alpha` times the true LQR abscissa; with
+`LogSumExp` it is `rho_alpha` times the smooth LQR abscissa.
 
 ## Result Definition
 
@@ -444,6 +468,11 @@ OptimOutput_C Optim_KxOut_WithKx0_C(
     double c);
 ```
 
+Both functions above always use `LogSumExp`. `Optim_KxOut_WithMeasure_C` has the
+arguments of `Optim_KxOut_WithKx0_C` followed by `const char* spectral_measure`,
+either `"energytrace"` or `"logsumexp"`; `Kx0` can be `NULL` with zero dimensions,
+and `beta = 0` selects the default of the measure.
+
 The return type is:
 
 ```c
@@ -489,7 +518,7 @@ All scalar values are written in the host's native endianness and ABI layout.
 Matrix payloads are column-major doubles.
 
 ```text
-uint32  magic = 0x3342464f       # request v3
+uint32  magic = 0x3442464f       # request v4
 int32   A_rows
 int32   A_cols
 int32   B_rows
@@ -510,6 +539,7 @@ double  rho_alpha
 double  beta
 double  r
 double  c
+int32   spectral_measure         # 0 LogSumExp, 1 energy trace
 double  A[A_rows * A_cols]
 double  B[B_rows * B_cols]
 double  C[C_rows * C_cols]
@@ -529,7 +559,7 @@ and the LQR initialization is used.
 
 The magic number identifies the request version. v0.1.0 used `0x3142464f`, with a
 mask of opposite meaning and no `ConstraintGainValues`; development builds also
-used `0x3242464f`. Both are rejected with an error asking to rebuild the client
+used `0x3242464f` and `0x3342464f`. All are rejected with an error asking to rebuild the client
 and `solver_exec` from the same version. The response format is unchanged.
 
 ### Response Layout

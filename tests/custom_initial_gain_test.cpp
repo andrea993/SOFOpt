@@ -101,9 +101,21 @@ void TestCAbi()
             "The C ABI changed the LQR reference cost");
     std::free(result.Kx);
     std::free(result.Ky);
+
+    for (const char* measure : {"energytrace", "logsumexp", "unknown"}) {
+        const auto selected = Optim_KxOut_WithMeasure_C(
+            &a, 1, 1, &b, 1, 1, &c_matrix, 1, 1,
+            &q, 1, 1, &r_matrix, 1, 1, &x0, 1,
+            &kx0, 1, 1, &constraint_gain, 1, 1, &constraint_value, 1, 1,
+            false, 1e-6, 0.0, 1e-5, 500.0, measure);
+        Require((selected.Kx != nullptr) == (std::string(measure) != "unknown"),
+                std::string("Unexpected C ABI result for ") + measure + ": " + selected.result);
+        std::free(selected.Kx);
+        std::free(selected.Ky);
+    }
 }
 
-std::string MakeScalarRequest(std::uint32_t magic, bool with_kx0)
+std::string MakeScalarRequest(std::uint32_t magic, bool with_kx0, std::int32_t measure = SOFOpt_ExecProtocol::kMeasureEnergyTrace)
 {
     std::ostringstream output(std::ios::binary);
     const std::int32_t one = 1;
@@ -129,6 +141,7 @@ std::string MakeScalarRequest(std::uint32_t magic, bool with_kx0)
     WriteScalar(output, beta);
     WriteScalar(output, softplus_r);
     WriteScalar(output, softplus_c);
+    WriteScalar(output, measure);
     output.write(reinterpret_cast<const char*>(matrices), sizeof(matrices));
     WriteScalar(output, constraint);
     WriteScalar(output, constraint_value);
@@ -153,7 +166,19 @@ void TestBinaryProtocol()
     Require(ReadProblem(without_kx0).Kx0.size() == 0,
             "A request without Kx0 must select the LQR initialization");
 
-    for (const auto magic : {kLegacyRequestMagicV1, kLegacyRequestMagicV2, 0U}) {
+    Require(custom.spectral_measure == SpectralMeasure::EnergyTrace, "The protocol did not read the energy trace");
+    std::istringstream logsumexp(MakeScalarRequest(kRequestMagic, false, kMeasureLogSumExp), std::ios::binary);
+    Require(ReadProblem(logsumexp).spectral_measure == SpectralMeasure::LogSumExp, "The protocol did not read LogSumExp");
+    std::istringstream unknown(MakeScalarRequest(kRequestMagic, false, 7), std::ios::binary);
+    bool unknown_rejected = false;
+    try {
+        (void)ReadProblem(unknown);
+    } catch (const std::runtime_error&) {
+        unknown_rejected = true;
+    }
+    Require(unknown_rejected, "An unknown spectral measure was accepted");
+
+    for (const auto magic : {kLegacyRequestMagicV1, kLegacyRequestMagicV2, kLegacyRequestMagicV3, 0U}) {
         std::istringstream old_request(MakeScalarRequest(magic, false), std::ios::binary);
         bool rejected = false;
         try {

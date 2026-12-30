@@ -4,6 +4,9 @@
 #include <Eigen/Dense>
 #include <string>
 
+#include "OptimizationAlgorithm.hpp"
+#include "SpectralMeasure.hpp"
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,9 +25,12 @@ struct SOF_Problem
     Eigen::MatrixXd Kx0;
     bool use_P_precond = true;
     double rho_alpha = 1e-6;
-    double beta = 100.0; // Softmax spectral absicssa
+    double beta = 0.0; // Accuracy of the soft spectral abscissa, 0 = default of the measure
     double r = 1e-5; //Softplus cost
     double c = 500; //Softplus cost
+    SpectralMeasure spectral_measure = SpectralMeasure::EnergyTrace;
+    OptimizationAlgorithm algorithm = OptimizationAlgorithm::StructuredSqp;
+    double max_time = 0.0; // Seconds, 0 = no limit
 };
 
 struct SOF_Result
