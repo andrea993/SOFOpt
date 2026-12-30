@@ -75,7 +75,7 @@ Options of `SOF_Problem`:
 | `rho_alpha` | `1e-6` | The spectral abscissa must not exceed `rho_alpha` times that of the LQR closed loop. |
 | `Kx0` | empty | Starting full-state gain, also unstable. Empty selects the LQR gain, which is recommended. |
 | `use_P_precond` | `true` | Riccati preconditioning. |
-| `spectral_measure` | `EnergyTrace` | Smooth bound of the spectral abscissa: `EnergyTrace` or `LogSumExp`, see `src/SpectralMeasure.hpp`. |
+| `spectral_measure` | `EnergyTrace` | Smooth bound of the spectral abscissa: `EnergyTrace` or `LogSumExp`; `EnergyNorm` is only for comparison. See `src/SpectralMeasure.hpp`. |
 | `beta` | `0` | Accuracy of the smooth bound. `0` selects `1e4` for `EnergyTrace` and `100` for `LogSumExp`. Do not reuse a value tuned for the other measure. |
 | `r`, `c` | `1e-5`, `500` | Offset and sharpness of the shift that keeps the cost defined for unstable gains. |
 | `algorithm` | `StructuredSqp` | Other algorithms, from NLopt or a projected gradient, are available for comparison: see `src/OptimizationAlgorithm.hpp`. |

@@ -15,14 +15,21 @@
 
     LogSumExp    (1/beta) log sum_i exp(beta Re(lambda_i)) <= alpha + log(n) / beta.
                  Not differentiable where eigenvalues coalesce.
+
+    EnergyNorm   the unique sigma > alpha such that
+                     int_0^inf ||exp((A - sigma I) t)||_F^2 dt = beta,
+                 i.e. the smoothed spectral abscissa of Vanbiervliet et al. (2009)
+                 with nu = 1 / beta. Analytic, but it depends on the state coordinates
+                 and its distance from alpha is unbounded. For comparison only.
 */
 enum class SpectralMeasure
 {
     LogSumExp,
+    EnergyNorm,
     EnergyTrace
 };
 
-// Accepted names: "energytrace", "logsumexp".
+// Accepted names: "energytrace", "logsumexp", "energynorm".
 SpectralMeasure SpectralMeasureFromName(const std::string &name);
 
 // The same beta does not give the same accuracy with different measures.

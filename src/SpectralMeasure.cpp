@@ -63,6 +63,44 @@ double SolveEnergyEquation(const Function &f, const double target, const double 
     throw std::runtime_error("The energy equation of the spectral measure did not converge");
 }
 
+std::pair<double, MatrixXd> EnergyNorm(const MatrixXd &A, const double beta, const bool eval_gradient)
+{
+    const int n = static_cast<int>(A.rows());
+    const MatrixXd I = MatrixXd::Identity(n, n);
+
+    // The Frobenius norm is invariant under the orthogonal Schur basis.
+    const Eigen::RealSchur<MatrixXd> schur(A);
+    if (schur.info() != Eigen::Success)
+        throw std::runtime_error("The Schur decomposition of the spectral measure failed");
+    const MatrixXd &T = schur.matrixT();
+    const VectorXd real_parts = T.eigenvalues().real();
+    const double alpha = real_parts.maxCoeff();
+
+    // The energy of a normal matrix with the same eigenvalues is a lower bound.
+    const Eigen::ArrayXd gaps = alpha - real_parts.array();
+    const double start = SolveEnergyEquation([&](const double d) {
+        const Eigen::ArrayXd terms = 0.5 / (d + gaps);
+        return std::pair{terms.sum(), -2.0 * terms.square().sum()};
+    }, beta, 0.5 / beta);
+
+    // X = int exp(Ft) exp(F^T t) dt and Y = int exp(F^T t) exp(Ft) dt, F = T - sigma I.
+    MatrixXd X, Y;
+    const double d = SolveEnergyEquation([&](const double gap) {
+        const MatrixXd F = T - (alpha + gap) * I;
+        X = ControlAlgebra::Slyap(F, I);
+        Y = ControlAlgebra::Slyap(F.transpose(), I);
+        return std::pair{X.trace(), -2.0 * Y.cwiseProduct(X).sum()};
+    }, beta, start);
+
+    MatrixXd gradient;
+    if (eval_gradient) {
+        const MatrixXd YX = Y * X;
+        gradient = schur.matrixU() * (YX / YX.trace()) * schur.matrixU().transpose();
+        CheckGradient(gradient);
+    }
+    return {alpha + d, gradient};
+}
+
 /*
     H = sum_j ((2 sigma - lambda_j) I - A)^{-2} from the eigenvectors, H = V h(D) V^{-1} with
     h(z) = sum_j (2 sigma - lambda_j - z)^{-2}, in O(n^3). Returns false when V is
@@ -158,6 +196,8 @@ std::pair<double, MatrixXd> Evaluate(const MatrixXd &A, const double beta, const
 {
     CheckInput(A, beta);
     switch (measure) {
+    case SpectralMeasure::EnergyNorm:
+        return EnergyNorm(A, beta, eval_gradient);
     case SpectralMeasure::EnergyTrace:
         return EnergyTrace(ControlAlgebra::RealSchur(A), A, beta, eval_gradient);
     case SpectralMeasure::LogSumExp:
@@ -172,9 +212,11 @@ SpectralMeasure SpectralMeasureFromName(const std::string &name)
 {
     if (name == "logsumexp")
         return SpectralMeasure::LogSumExp;
+    if (name == "energynorm")
+        return SpectralMeasure::EnergyNorm;
     if (name == "energytrace")
         return SpectralMeasure::EnergyTrace;
-    throw std::invalid_argument("Unknown spectral measure '" + name + "': use energytrace or logsumexp");
+    throw std::invalid_argument("Unknown spectral measure '" + name + "': use energytrace, logsumexp or energynorm");
 }
 
 double DefaultBeta(const SpectralMeasure measure)

@@ -25,14 +25,14 @@ MatrixXd RandomMatrix(int n)
     return MatrixXd::NullaryExpr(n, n, [&]() { return normal(rng); });
 }
 
-double DirectionalError(const MatrixXd& A, double beta)
+double DirectionalError(const MatrixXd& A, double beta, SpectralMeasure measure)
 {
-    const MatrixXd gradient = SmoothAbscissaGradient(A, beta, SpectralMeasure::EnergyTrace).second;
+    const MatrixXd gradient = SmoothAbscissaGradient(A, beta, measure).second;
     MatrixXd D = RandomMatrix(static_cast<int>(A.rows()));
     D /= D.norm();
     const double h = 1e-6;
-    const double difference = (SmoothAbscissaValue(A + h * D, beta, SpectralMeasure::EnergyTrace) -
-                               SmoothAbscissaValue(A - h * D, beta, SpectralMeasure::EnergyTrace)) / (2.0 * h);
+    const double difference = (SmoothAbscissaValue(A + h * D, beta, measure) -
+                               SmoothAbscissaValue(A - h * D, beta, measure)) / (2.0 * h);
     return std::abs(difference - gradient.cwiseProduct(D).sum()) / gradient.norm();
 }
 
@@ -43,11 +43,16 @@ void TestBoundsAndGradients()
         const double beta = trial % 2 ? 2.0 : 8.0;
         const MatrixXd A = RandomMatrix(n) / std::sqrt(n);
         const double alpha = ControlAlgebra::SpectralAbscissa(A);
-        Require(DirectionalError(A, beta) < 1e-6, "Wrong gradient on a random matrix");
+        for (auto measure : {SpectralMeasure::EnergyTrace, SpectralMeasure::EnergyNorm})
+            Require(DirectionalError(A, beta, measure) < 1e-6, "Wrong gradient on a random matrix");
 
         const double energy_trace = SmoothAbscissaValue(A, beta, SpectralMeasure::EnergyTrace);
         Require(energy_trace >= alpha + 0.5 / beta - 1e-10 && energy_trace <= alpha + 0.5 * n * n / beta + 1e-10,
                 "EnergyTrace is outside its bounds");
+        const double energy_norm = SmoothAbscissaValue(A, beta, SpectralMeasure::EnergyNorm);
+        const MatrixXd X = ControlAlgebra::Slyap(A - energy_norm * MatrixXd::Identity(n, n), MatrixXd::Identity(n, n));
+        Require(energy_norm > alpha && std::abs(X.trace() / beta - 1.0) < 1e-8, "EnergyNorm does not solve its equation");
+
         const MatrixXd T = RandomMatrix(n) + 4.0 * MatrixXd::Identity(n, n);
         Require(std::abs(SmoothAbscissaValue(T * A * T.inverse(), beta, SpectralMeasure::EnergyTrace) - energy_trace) < 1e-8,
                 "EnergyTrace depends on the state coordinates");
@@ -78,7 +83,8 @@ void TestLargeMatrix()
 {
     for (int n : {60, 150}) {
         const MatrixXd A = RandomMatrix(n) / std::sqrt(n) - 2.0 * MatrixXd::Identity(n, n);
-        Require(DirectionalError(A, 100.0) < 1e-5, "Wrong gradient on a large matrix");
+        for (auto measure : {SpectralMeasure::EnergyTrace, SpectralMeasure::EnergyNorm})
+            Require(DirectionalError(A, 100.0, measure) < 1e-5, "Wrong gradient on a large matrix");
     }
 }
 
