@@ -75,6 +75,54 @@ void TestSolver()
     Require(failures.empty(), failures);
 }
 
+// The free entries of Ky as variables, from the projected LQR gain: same minimum as the lifted
+// program with every algorithm, and prescribed entries respected exactly.
+void TestOutputGainVariables()
+{
+    SOF_Problem problem;
+    problem.A = (MatrixXd(3, 3) << 0.0, 1.0, 0.0, 0.5, -0.4, 1.0, 0.0, 0.0, -2.0).finished();
+    problem.B = (MatrixXd(3, 1) << 0.0, 1.0, 0.5).finished();
+    problem.C = (MatrixXd(2, 3) << 1.0, 0.0, 0.0, 0.0, 1.0, 0.0).finished();
+    problem.Q = MatrixXd::Identity(3, 3);
+    problem.R = MatrixXd::Identity(1, 1);
+    problem.X0 = VectorXd::Ones(3);
+    problem.ConstraintGain = Eigen::Matrix<bool, Eigen::Dynamic, Eigen::Dynamic>::Constant(1, 2, false);
+    problem.ConstraintGainValues = MatrixXd::Zero(1, 2);
+    problem.beta = 1000.0;
+    problem.max_time = 5.0;
+
+    std::string failures;
+    for (const bool precond : {false, true}) {
+        for (const bool fixed_entry : {false, true}) {
+            problem.use_P_precond = precond;
+            problem.ConstraintGain(0, 1) = fixed_entry;
+            problem.ConstraintGainValues(0, 1) = fixed_entry ? 1.0 : 0.0;
+            problem.algorithm = OptimizationAlgorithm::StructuredSqp;
+            problem.output_gain_variables = false;
+            const auto lifted = SolveOutputFeedback(problem);
+            problem.output_gain_variables = true;
+            for (const char* name : {"slsqp", "cobyla", "auglag-lbfgs", "auglag-tnewton", "auglag-mma",
+                                     "auglag-ccsaq", "auglag-sbplx", "projected-gradient", "structured-sqp"}) {
+                problem.algorithm = OptimizationAlgorithmFromName(name);
+                const auto result = SolveOutputFeedback(problem);
+                if (!(std::abs(result.optim_cost / lifted.optim_cost - 1.0) < 1e-5))
+                    failures += std::string(name) + ": cost " + std::to_string(result.optim_cost) + " instead of " +
+                                std::to_string(lifted.optim_cost) + "\n";
+                if ((result.Kx - result.Ky * problem.C).norm() > 1e-10)
+                    failures += std::string(name) + ": Kx is not an output-feedback gain\n";
+                if (fixed_entry && std::abs(result.Ky(0, 1) - 1.0) > 1e-10)
+                    failures += std::string(name) + ": fixed entry not respected\n";
+            }
+        }
+    }
+    Require(failures.empty(), failures);
+
+    problem.ConstraintGain.setConstant(true);
+    problem.ConstraintGainValues = (MatrixXd(1, 2) << 3.0, 2.0).finished();
+    Require((SolveOutputFeedback(problem).Ky - problem.ConstraintGainValues).norm() < 1e-10,
+            "A completely fixed gain must be returned unchanged");
+}
+
 // No affine constraint (all states measured), then no free variable (every entry fixed).
 void TestDegenerateConstraintSets()
 {
@@ -143,6 +191,7 @@ int main()
         TestDegenerateConstraintSets();
         TestSingularShiftStops();
         TestSolver();
+        TestOutputGainVariables();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;

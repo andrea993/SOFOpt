@@ -239,6 +239,7 @@ struct SOF_Problem
     SpectralMeasure spectral_measure = SpectralMeasure::EnergyTrace;
     OptimizationAlgorithm algorithm = OptimizationAlgorithm::StructuredSqp;
     double max_time = 0.0; // Seconds, 0 = no limit
+    bool output_gain_variables = false;
 };
 ```
 
@@ -291,6 +292,14 @@ continues to define the softplus parameters, relative spectral-abscissa bound,
 reported `init_cost`, and (when enabled) Riccati preconditioner. This separation
 allows an unstable `Kx0`: the smooth objective remains evaluable while the
 optimizer moves toward the LQR-derived stability constraint.
+
+### Output-Gain Variables
+
+`problem.output_gain_variables = true` (with `solver_exec`, `SOFOPT_OUTPUT_GAIN_VARIABLES=1`) optimizes
+only the free entries of `Ky`, without equality constraints. The start is the initial gain projected on the
+output-feedback gains; it can be unstable, since the shifted cost is still defined there. This option is
+experimental and off by default: from the LQR gain, the lifted variables are more reliable
+(see `studies/output_gain_variables`).
 
 ### Fixed Gain Constraints
 

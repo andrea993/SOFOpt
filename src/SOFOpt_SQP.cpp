@@ -7,6 +7,36 @@
 #include "ProjectedGradient.hpp"
 #include "StructuredSqp.hpp"
 
+namespace
+{
+// A function of the lifted gain restricted to x = base + Z t. An empty Z leaves x unchanged.
+struct AffineFunction
+{
+    nlopt_func function;
+    SOFOpt_SQP::OptData *data;
+    Eigen::MatrixXd Z;
+    Eigen::VectorXd base;
+
+    Eigen::VectorXd Expand(const Eigen::VectorXd &t) const
+    {
+        return base.size() == 0 ? t : Eigen::VectorXd(base + Z * t);
+    }
+
+    static double Evaluate(unsigned n, const double *t, double *grad, void *self_ptr)
+    {
+        const auto &self = *static_cast<const AffineFunction *>(self_ptr);
+        if (self.base.size() == 0)
+            return self.function(n, t, grad, self.data);
+        const Eigen::VectorXd x = self.Expand(Eigen::Map<const Eigen::VectorXd>(t, n));
+        Eigen::VectorXd full_gradient(grad != nullptr ? x.size() : 0);
+        const double value = self.function(static_cast<unsigned>(x.size()), x.data(), grad != nullptr ? full_gradient.data() : nullptr, self.data);
+        if (grad != nullptr)
+            Eigen::Map<Eigen::VectorXd>(grad, n) = self.Z.transpose() * full_gradient;
+        return value;
+    }
+};
+} // namespace
+
 SOF_Result SOFOpt_SQP::Optim_KxOut(const SOF_Problem &problem)
 {
     int Nx = problem.A.rows();
@@ -104,7 +134,6 @@ SOF_Result SOFOpt_SQP::Optim_KxOut(const SOF_Problem &problem)
     const double xtol_rel = 1e-8;
     const bool use_nlopt = problem.algorithm != OptimizationAlgorithm::ProjectedGradient &&
                            problem.algorithm != OptimizationAlgorithm::StructuredSqp;
-    nlopt_opt opt = use_nlopt ? CreateNloptOptimizer(problem.algorithm, Nx * Nu, xtol_rel) : nullptr;
 
     // Null gain constraints
     auto nullGain_constraint = [](unsigned m, double *result, unsigned n, const double *x, double *grad, void *data) -> void
@@ -125,8 +154,6 @@ SOF_Result SOFOpt_SQP::Optim_KxOut(const SOF_Problem &problem)
         K_null = Kx * optData_ptr->OutputNullSpace;
     };
     auto nullGain_constraint_TOL = std::vector<double>(Nu * OutputNullSpace.cols(), 1e-6);
-    if (use_nlopt && !nullGain_constraint_TOL.empty())
-        nlopt_add_equality_mconstraint(opt, Nu * OutputNullSpace.cols(), nullGain_constraint, &optData, nullGain_constraint_TOL.data());
 
     // Fixed Ky-entry constraints.
     auto gain_constraint = [](unsigned m, double *result, unsigned n, const double *x, double *grad, void *data) -> void
@@ -154,8 +181,6 @@ SOF_Result SOFOpt_SQP::Optim_KxOut(const SOF_Problem &problem)
         }
     };
     auto gain_constraint_TOL = std::vector<double>(constraintGainMap.size(), 1e-6);
-    if (use_nlopt && !gain_constraint_TOL.empty())
-        nlopt_add_equality_mconstraint(opt, constraintGainMap.size(), gain_constraint, &optData, gain_constraint_TOL.data());
 
     // Schur spectral constraints
     auto eigen_constraint = [](unsigned n, const double *x, double *grad, void *data) -> double
@@ -203,47 +228,86 @@ SOF_Result SOFOpt_SQP::Optim_KxOut(const SOF_Problem &problem)
         for (const auto &constr_item : constraintGainMap)
             optData.e(index++) = constr_item.second;
     }
-    if (use_nlopt)
+
+    Eigen::VectorXd x = Eigen::Map<const Eigen::VectorXd>(Kx_P.data(), Kx_P.size());
+
+    // Affine set of the output-feedback gains: x = base + Z t, with Z orthonormal and one t for
+    // each free entry of Ky. t = Z^T x is the nearest admissible gain in the current coordinates:
+    // with the preconditioner, the distance is measured in the Riccati metric.
+    AffineFunction objective{SOFOpt_SQP::Fitness, &optData, {}, {}};
+    AffineFunction constraint{eigen_constraint, &optData, {}, {}};
+    if (problem.output_gain_variables)
     {
-        nlopt_add_inequality_constraint(opt, eigen_constraint, &optData, eigen_constraint_TOL);
-        nlopt_set_min_objective(opt, SOFOpt_SQP::Fitness, &optData);
+        const int n = Nx * Nu;
+        Eigen::MatrixXd Z = Eigen::MatrixXd::Identity(n, n);
+        Eigen::VectorXd base = Eigen::VectorXd::Zero(n);
+        if (optData.E.cols() > 0)
+        {
+            const Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(optData.E);
+            const Eigen::MatrixXd full_basis = qr.householderQ() * Eigen::MatrixXd::Identity(n, n);
+            Z = full_basis.rightCols(n - qr.rank());
+            base = optData.E.transpose().completeOrthogonalDecomposition().solve(optData.e);
+        }
+        objective.Z = constraint.Z = Z;
+        objective.base = constraint.base = base;
+        x = Z.transpose() * x;
+    }
+
+    if (x.size() == 0)
+        status = "SUCCESS"; // every entry of Ky is fixed
+    else if (use_nlopt)
+    {
+        nlopt_opt opt = CreateNloptOptimizer(problem.algorithm, x.size(), xtol_rel);
+        if (!problem.output_gain_variables)
+        {
+            if (!nullGain_constraint_TOL.empty())
+                nlopt_add_equality_mconstraint(opt, Nu * OutputNullSpace.cols(), nullGain_constraint, &optData, nullGain_constraint_TOL.data());
+            if (!gain_constraint_TOL.empty())
+                nlopt_add_equality_mconstraint(opt, constraintGainMap.size(), gain_constraint, &optData, gain_constraint_TOL.data());
+        }
+        nlopt_add_inequality_constraint(opt, AffineFunction::Evaluate, &constraint, eigen_constraint_TOL);
+        nlopt_set_min_objective(opt, AffineFunction::Evaluate, &objective);
         if (problem.max_time > 0.0)
             nlopt_set_maxtime(opt, problem.max_time);
 
         // The default first step of the derivative-free methods ignores the scale of the gain.
         if (problem.algorithm == OptimizationAlgorithm::Cobyla || problem.algorithm == OptimizationAlgorithm::AuglagSbplx)
-            nlopt_set_initial_step1(opt, std::max(1e-3, 0.1 * Kx_P.norm() / std::sqrt(double(Kx_P.size()))));
+            nlopt_set_initial_step1(opt, std::max(1e-3, 0.1 * x.norm() / std::sqrt(double(x.size()))));
 
         double minf;
-        status = nlopt_result_to_string(nlopt_optimize(opt, Kx_P.data(), &minf));
+        status = nlopt_result_to_string(nlopt_optimize(opt, x.data(), &minf));
 
         // Destroy the nlopt_opt object to free resources
         nlopt_destroy(opt);
     }
     else
     {
-        ProjectedGradient::Options options;
-        options.xtol_rel = xtol_rel;
-        options.constraint_tolerance = eigen_constraint_TOL;
-        options.max_time = problem.max_time;
-        const auto wrap = [&](auto function) {
-            return [&optData, function](const Eigen::VectorXd &x, Eigen::VectorXd *gradient) {
-                return function(static_cast<unsigned>(x.size()), x.data(), gradient ? gradient->data() : nullptr, &optData);
+        const auto wrap = [](AffineFunction &function) {
+            return [&function](const Eigen::VectorXd &point, Eigen::VectorXd *gradient) {
+                return AffineFunction::Evaluate(static_cast<unsigned>(point.size()), point.data(), gradient ? gradient->data() : nullptr, &function);
             };
         };
-        Eigen::VectorXd x = Eigen::Map<const Eigen::VectorXd>(Kx_P.data(), Kx_P.size());
+        const Eigen::MatrixXd E = problem.output_gain_variables ? Eigen::MatrixXd(x.size(), 0) : optData.E;
+        const Eigen::VectorXd e = problem.output_gain_variables ? Eigen::VectorXd(0) : optData.e;
         if (problem.algorithm == OptimizationAlgorithm::StructuredSqp)
         {
-            StructuredSqp::Options sqp_options;
-            sqp_options.xtol_rel = xtol_rel;
-            sqp_options.constraint_tolerance = eigen_constraint_TOL;
-            sqp_options.max_time = problem.max_time;
-            status = StructuredSqp::Minimize(wrap(SOFOpt_SQP::Fitness), wrap(eigen_constraint), optData.E, optData.e, x, sqp_options).status;
+            StructuredSqp::Options options;
+            options.xtol_rel = xtol_rel;
+            options.constraint_tolerance = eigen_constraint_TOL;
+            options.max_time = problem.max_time;
+            status = StructuredSqp::Minimize(wrap(objective), wrap(constraint), E, e, x, options).status;
         }
         else
-            status = ProjectedGradient::Minimize(wrap(SOFOpt_SQP::Fitness), wrap(eigen_constraint), optData.E, optData.e, x, options).status;
-        Kx_P = Eigen::Map<const Eigen::MatrixXd>(x.data(), Nu, Nx);
+        {
+            ProjectedGradient::Options options;
+            options.xtol_rel = xtol_rel;
+            options.constraint_tolerance = eigen_constraint_TOL;
+            options.max_time = problem.max_time;
+            status = ProjectedGradient::Minimize(wrap(objective), wrap(constraint), E, e, x, options).status;
+        }
     }
+    x = objective.Expand(x);
+    Kx_P = Eigen::Map<const Eigen::MatrixXd>(x.data(), Nu, Nx);
 
     //convert result to original coordinates
     Kx = Kx_P * Psqrt.inverse();

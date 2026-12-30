@@ -28,6 +28,8 @@ int main()
             problem.algorithm = OptimizationAlgorithmFromName(algorithm);
         if (const char* max_time = std::getenv("SOFOPT_MAX_TIME"))
             problem.max_time = std::atof(max_time);
+        if (const char* output_gain = std::getenv("SOFOPT_OUTPUT_GAIN_VARIABLES"))
+            problem.output_gain_variables = std::atoi(output_gain) != 0;
         response.status = SOFOpt_ExecProtocol::kSuccess;
         response.result = SolveOutputFeedback(problem);
         response.message = response.result.result;

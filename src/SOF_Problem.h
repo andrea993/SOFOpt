@@ -31,6 +31,10 @@ struct SOF_Problem
     SpectralMeasure spectral_measure = SpectralMeasure::EnergyTrace;
     OptimizationAlgorithm algorithm = OptimizationAlgorithm::StructuredSqp;
     double max_time = 0.0; // Seconds, 0 = no limit
+    // Optimize the free entries of Ky instead of the whole Kx: fewer variables and no equality
+    // constraint. The start is the projection of the initial gain (LQR or Kx0) on the
+    // output-feedback gains. It can be unstable: the shifted cost is still defined there.
+    bool output_gain_variables = false;
 };
 
 struct SOF_Result
