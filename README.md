@@ -489,7 +489,7 @@ All scalar values are written in the host's native endianness and ABI layout.
 Matrix payloads are column-major doubles.
 
 ```text
-uint32  magic = 0x3142464f       # v1, LQR initialization
+uint32  magic = 0x3342464f       # request v3
 int32   A_rows
 int32   A_cols
 int32   B_rows
@@ -503,6 +503,8 @@ int32   R_cols
 int32   X0_size
 int32   ConstraintGain_rows
 int32   ConstraintGain_cols
+int32   Kx0_rows                 # 0 for LQR initialization
+int32   Kx0_cols                 # 0 for LQR initialization
 uint8   use_P_precond
 double  rho_alpha
 double  beta
@@ -516,20 +518,19 @@ double  R[R_rows * R_cols]
 double  X0[X0_size]
 uint8   ConstraintGain[ConstraintGain_rows * ConstraintGain_cols]
 double  ConstraintGainValues[ConstraintGain_rows * ConstraintGain_cols]
+double  Kx0[Kx0_rows * Kx0_cols]
 ```
 
 `ConstraintGain` entries are interpreted as false when zero and true otherwise.
 
-This request is **not** compatible with v0.1.0, although the magic number is the
-same: the mask has the opposite meaning and the `ConstraintGainValues` payload
-was added. Do not combine a client and a `solver_exec` from different versions:
-the mismatch cannot be detected from the header.
+To start from a custom gain, set the `Kx0` dimensions to `B_cols x A_rows` and
+append its payload. With both dimensions equal to zero there is no `Kx0` payload
+and the LQR initialization is used.
 
-For custom initialization, request v2 uses magic `0x3242464f`, adds
-`int32 Kx0_rows` and `int32 Kx0_cols` immediately after
-`ConstraintGain_cols`, and appends the column-major `double Kx0[Kx0_rows *
-Kx0_cols]` payload after `ConstraintGainValues`. The dimensions must be
-`B_cols x A_rows`. The response format and its v1 response magic are unchanged.
+The magic number identifies the request version. v0.1.0 used `0x3142464f`, with a
+mask of opposite meaning and no `ConstraintGainValues`; development builds also
+used `0x3242464f`. Both are rejected with an error asking to rebuild the client
+and `solver_exec` from the same version. The response format is unchanged.
 
 ### Response Layout
 

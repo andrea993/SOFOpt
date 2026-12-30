@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <istream>
+#include <limits>
 #include <ostream>
 #include <stdexcept>
 #include <vector>
@@ -102,10 +103,17 @@ namespace SOFOpt_ExecProtocol
 SOF_Problem ReadProblem(std::istream& input)
 {
     const auto magic = ReadScalar<std::uint32_t>(input);
-    if (magic != kMagic && magic != kMagicWithKx0) {
+    if (magic == kLegacyRequestMagicV1 || magic == kLegacyRequestMagicV2) {
+        // Older gateways write the whole request before reading the response:
+        // consume it, so that they receive this error and not a broken pipe.
+        input.ignore(std::numeric_limits<std::streamsize>::max());
+        throw std::runtime_error(
+            "Incompatible solver request version: the client and solver_exec "
+            "come from different SOFOpt versions. Rebuild both from the same version");
+    }
+    if (magic != kRequestMagic) {
         throw std::runtime_error("Invalid solver request header");
     }
-    const bool has_kx0 = magic == kMagicWithKx0;
 
     const auto a_rows = ReadScalar<std::int32_t>(input);
     const auto a_cols = ReadScalar<std::int32_t>(input);
@@ -120,8 +128,8 @@ SOF_Problem ReadProblem(std::istream& input)
     const auto x0_size = ReadScalar<std::int32_t>(input);
     const auto constraint_gain_rows = ReadScalar<std::int32_t>(input);
     const auto constraint_gain_cols = ReadScalar<std::int32_t>(input);
-    const auto kx0_rows = has_kx0 ? ReadScalar<std::int32_t>(input) : 0;
-    const auto kx0_cols = has_kx0 ? ReadScalar<std::int32_t>(input) : 0;
+    const auto kx0_rows = ReadScalar<std::int32_t>(input);
+    const auto kx0_cols = ReadScalar<std::int32_t>(input);
     const auto use_p_precond = ReadScalar<std::uint8_t>(input);
     const auto rho_alpha = ReadScalar<double>(input);
     const auto beta = ReadScalar<double>(input);
@@ -137,7 +145,7 @@ SOF_Problem ReadProblem(std::istream& input)
     problem.X0 = ReadDoubleVector(input, x0_size);
     problem.ConstraintGain = ReadLogicalMatrix(input, constraint_gain_rows, constraint_gain_cols);
     problem.ConstraintGainValues = ReadDoubleMatrix(input, constraint_gain_rows, constraint_gain_cols);
-    if (has_kx0) {
+    if (kx0_rows != 0 || kx0_cols != 0) {
         problem.Kx0 = ReadDoubleMatrix(input, kx0_rows, kx0_cols);
     }
     problem.use_P_precond = use_p_precond != 0;
@@ -160,7 +168,7 @@ void WriteResponse(std::ostream& output, const SolverResponse& response)
         : (response.message.empty() ? result.result : response.message);
     const auto message_length = static_cast<std::int32_t>(std::min<std::size_t>(message.size(), 4096U));
 
-    WriteScalar(output, kMagic);
+    WriteScalar(output, kResponseMagic);
     WriteScalar(output, response.status);
     WriteScalar(output, kx_rows);
     WriteScalar(output, kx_cols);

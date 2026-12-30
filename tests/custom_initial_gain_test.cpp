@@ -103,39 +103,66 @@ void TestCAbi()
     std::free(result.Ky);
 }
 
-void TestBinaryProtocolV2()
+std::string MakeScalarRequest(std::uint32_t magic, bool with_kx0)
 {
     std::ostringstream output(std::ios::binary);
     const std::int32_t one = 1;
+    const std::int32_t kx0_size = with_kx0 ? 1 : 0;
     const std::uint8_t no_precond = 0;
     const double rho_alpha = 1e-6;
     const double beta = 100.0;
     const double softplus_r = 1e-5;
     const double softplus_c = 500.0;
     const double matrices[] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
-    const std::uint8_t constraint = 0;
-    const double constraint_value = 0.0;
-    const double kx0 = 0.0;
+    const std::uint8_t constraint = 1;
+    const double constraint_value = 0.25;
+    const double kx0 = 0.5;
 
-    WriteScalar(output, SOFOpt_ExecProtocol::kMagicWithKx0);
-    for (int i = 0; i < 15; ++i) {
+    WriteScalar(output, magic);
+    for (int i = 0; i < 13; ++i) {
         WriteScalar(output, one);
     }
+    WriteScalar(output, kx0_size);
+    WriteScalar(output, kx0_size);
     WriteScalar(output, no_precond);
     WriteScalar(output, rho_alpha);
     WriteScalar(output, beta);
     WriteScalar(output, softplus_r);
     WriteScalar(output, softplus_c);
     output.write(reinterpret_cast<const char*>(matrices), sizeof(matrices));
-    output.write(reinterpret_cast<const char*>(&constraint), sizeof(constraint));
-    output.write(reinterpret_cast<const char*>(&constraint_value), sizeof(constraint_value));
-    output.write(reinterpret_cast<const char*>(&kx0), sizeof(kx0));
+    WriteScalar(output, constraint);
+    WriteScalar(output, constraint_value);
+    if (with_kx0) {
+        WriteScalar(output, kx0);
+    }
+    return output.str();
+}
 
-    std::istringstream input(output.str(), std::ios::binary);
-    const auto problem = SOFOpt_ExecProtocol::ReadProblem(input);
-    Require(problem.Kx0.rows() == 1 && problem.Kx0.cols() == 1 &&
-                problem.Kx0(0, 0) == 0.0,
-            "The v2 executable protocol did not deserialize Kx0");
+void TestBinaryProtocol()
+{
+    using namespace SOFOpt_ExecProtocol;
+
+    std::istringstream with_kx0(MakeScalarRequest(kRequestMagic, true), std::ios::binary);
+    const auto custom = ReadProblem(with_kx0);
+    Require(custom.Kx0.size() == 1 && custom.Kx0(0, 0) == 0.5,
+            "The executable protocol did not deserialize Kx0");
+    Require(custom.ConstraintGain(0, 0) && custom.ConstraintGainValues(0, 0) == 0.25,
+            "The executable protocol did not deserialize the gain constraints");
+
+    std::istringstream without_kx0(MakeScalarRequest(kRequestMagic, false), std::ios::binary);
+    Require(ReadProblem(without_kx0).Kx0.size() == 0,
+            "A request without Kx0 must select the LQR initialization");
+
+    for (const auto magic : {kLegacyRequestMagicV1, kLegacyRequestMagicV2, 0U}) {
+        std::istringstream old_request(MakeScalarRequest(magic, false), std::ios::binary);
+        bool rejected = false;
+        try {
+            (void)ReadProblem(old_request);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected, "A request with an incompatible header was accepted");
+    }
 }
 } // namespace
 
@@ -144,7 +171,7 @@ int main()
     try {
         TestCppApi();
         TestCAbi();
-        TestBinaryProtocolV2();
+        TestBinaryProtocol();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
