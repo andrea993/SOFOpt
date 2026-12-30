@@ -414,7 +414,16 @@ OptimOutput_C Optim_KxOut_C(
     double c);
 ```
 
-This original entry point remains ABI-compatible and uses LQR initialization.
+This entry point uses LQR initialization. It is **not** compatible with v0.1.0,
+although the symbol name is the same:
+
+- the `Structure` mask was replaced by `ConstraintGain`, which has the opposite
+  meaning (`true` now fixes an entry, instead of leaving it free);
+- the `ConstraintGainValues` arguments were added.
+
+Callers written for v0.1.0 must be updated and recompiled. To reproduce the old
+behavior, pass `ConstraintGain = !Structure` and `ConstraintGainValues = 0`.
+
 To supply a custom initial gain, use the additional export:
 
 ```c
@@ -510,6 +519,11 @@ double  ConstraintGainValues[ConstraintGain_rows * ConstraintGain_cols]
 ```
 
 `ConstraintGain` entries are interpreted as false when zero and true otherwise.
+
+This request is **not** compatible with v0.1.0, although the magic number is the
+same: the mask has the opposite meaning and the `ConstraintGainValues` payload
+was added. Do not combine a client and a `solver_exec` from different versions:
+the mismatch cannot be detected from the header.
 
 For custom initialization, request v2 uses magic `0x3242464f`, adds
 `int32 Kx0_rows` and `int32 Kx0_cols` immediately after
