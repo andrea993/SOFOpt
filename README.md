@@ -25,7 +25,41 @@ The method:
 
 The problem is not convex: the result is a local solution, and it must be checked as described below.
 
-A MATLAB and GNU Octave interface is available in [SOFOpt_MATLAB](https://github.com/andrea993/SOFOpt_MATLAB).
+## Interfaces
+
+| Language | Repository |
+| --- | --- |
+| MATLAB and GNU Octave | [SOFOpt_MATLAB](https://github.com/andrea993/SOFOpt_MATLAB) |
+| Python | [SOFOpt_Python](https://github.com/andrea993/SOFOpt_Python) |
+| Julia | [SOFOpt_Julia](https://github.com/andrea993/SOFOpt_Julia) |
+| C++, C, and executable | this repository, see [Use](#use) and [Other interfaces](#other-interfaces) |
+
+All of them call this library and include the examples below.
+
+## Examples
+
+The SOFOpt gain uses only the outputs `y`. The LQR gain, taken as reference, uses the full state, so its cost is a lower bound.
+
+| Example | States, inputs, outputs | Free entries of `Ky` | LQR cost | SOFOpt cost | Increase | Spectral abscissa | Bound |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AC1: aircraft, from [COMPleib](http://www.compleib.de) | 5, 3, 3 | 9 | 13.4735 | 14.3283 | 6.34 % | -0.2811 | -0.2810 |
+| AC10: aeroelastic aircraft model, from COMPleib | 55, 2, 2 | 4 | 11856.9 | 2571321 | 21586 % | -0.02096 | -0.01735 |
+| TG-like: inspired by a turbine generator | 10, 2, 2 | 4 | 6.7670 | 10.5829 | 56.4 % | -0.05496 | -0.03124 |
+| Leader-follower: eight agents with local measurements | 24, 8, 24 | 24 of 192 | 6133291 | 6188934 | 0.91 % | -0.02006 | -0.003162 |
+| Room temperature: ten rooms, three heaters | 10, 3, 4 | 12 | 14.2695 | 14.2706 | 0.008 % | -0.05316 | -0.05239 |
+| Spring-damper chain: 25 masses, five forces | 50, 5, 10 | 50 | 6.5927 | 6.8113 | 3.32 % | -0.04097 | -0.04068 |
+
+Each row is one call from the LQR gain, with the options set in the example. On a laptop the chain takes about ten seconds, each of
+the others less than one. On the chain the solver stops because of rounding errors, and the cost changes by a few percent with the
+compiler and the numerical libraries. On AC10 the increase is large because only four gain entries control 55 states.
+
+The figures show the free responses from `X0` with the two gains.
+
+| AC1 | TG-like |
+| :---: | :---: |
+| ![States of AC1 with the LQR and SOFOpt gains](docs/images/AC1.png) | ![States of the TG-like model with the LQR and SOFOpt gains](docs/images/TG_like.png) |
+| **Room temperature** | **Spring-damper chain** |
+| ![Temperatures of the ten rooms with the LQR and SOFOpt gains](docs/images/RoomTemperature.png) | ![Positions of the 25 masses with the LQR and SOFOpt gains](docs/images/SpringDampers.png) |
 
 ## Build
 
