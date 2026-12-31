@@ -65,7 +65,7 @@ The figures show the free responses from `X0` with the two gains.
 
 ## Build
 
-Requirements: CMake 3.21, a C++17 compiler, Eigen 3, LAPACK, and NLopt.
+Requirements: CMake 3.21, a C++17 compiler, Eigen 3.4 or later, LAPACK, and NLopt.
 
 ```sh
 cmake --preset SOFOpt-Linux
@@ -80,7 +80,7 @@ The build produces the shared library `lib/SOFOpt_Lib` and the executable `bin/s
 ZIP file.
 
 GitHub Actions builds, tests, and packages the library on Ubuntu 24.04 and Windows. The ZIP files are at the bottom of the page of each
-[run](https://github.com/andrea993/SOFOpt/actions/workflows/build.yml), and downloading them requires a GitHub account. The Windows
+[run](https://github.com/andrea993/SOFOpt/actions/workflows/build.yml) for 90 days, and downloading them requires a GitHub account. The Windows
 package contains the libraries it needs; the Linux package uses those of the system (`libnlopt0` and `liblapack3` on Ubuntu).
 
 ## Use
