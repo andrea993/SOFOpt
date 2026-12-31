@@ -360,7 +360,7 @@ std::pair<double, double> ControlAlgebra::SoftPlus(const double x, const SoftPlu
 
 MatrixXd ControlAlgebra::Ker(const MatrixXd &X, const double tol)
 {
-    const auto svd = X.jacobiSvd<Eigen::ComputeFullV>();
+    const Eigen::JacobiSVD<MatrixXd> svd(X, Eigen::ComputeFullV); // compiles with Eigen 3.4 and 5
     const auto rank = (svd.singularValues().array() > tol).count();
     return svd.matrixV().rightCols(X.cols() - rank);
 }
