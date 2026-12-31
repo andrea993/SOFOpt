@@ -1,5 +1,7 @@
 # SOFOpt
 
+[![Build](https://github.com/andrea993/SOFOpt/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/andrea993/SOFOpt/actions/workflows/build.yml)
+
 SOFOpt is a C++17 library for structured static output feedback of continuous-time linear systems. For the plant
 
 ```text
@@ -74,7 +76,12 @@ ctest --test-dir out/build/SOFOpt-Linux
 On Windows use the preset `SOFOpt-MSVC`, with Ninja and [vcpkg](https://vcpkg.io), which reads the dependencies from
 `vcpkg.json`; `VCPKG_ROOT` must be set.
 
-The build produces the shared library `lib/SOFOpt_Lib` and the executable `bin/solver_exec`.
+The build produces the shared library `lib/SOFOpt_Lib` and the executable `bin/solver_exec`. The target `package` collects them in a
+ZIP file.
+
+GitHub Actions builds, tests, and packages the library on Ubuntu 24.04 and Windows. The ZIP files are at the bottom of the page of each
+[run](https://github.com/andrea993/SOFOpt/actions/workflows/build.yml), and downloading them requires a GitHub account. The Windows
+package contains the libraries it needs; the Linux package uses those of the system (`libnlopt0` and `liblapack3` on Ubuntu).
 
 ## Use
 

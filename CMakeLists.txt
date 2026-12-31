@@ -60,6 +60,8 @@ install(TARGETS SOFOpt_Exec SOFOpt_Lib
     LIBRARY DESTINATION bin
     ARCHIVE DESTINATION lib
 )
+install(FILES src/SOFOpt_LibItf.h DESTINATION include)
+install(FILES LICENSE.md DESTINATION .)
 if(WIN32)
     if(MSVC)
         set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION bin)

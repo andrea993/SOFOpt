@@ -1,0 +1,82 @@
+name: Build
+
+on:
+  push:
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch: # button "Run workflow"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.preset }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, preset: SOFOpt-Linux }
+          - { os: windows-2025, preset: SOFOpt-MSVC }
+    env:
+      BUILD: out/build/${{ matrix.preset }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libeigen3-dev liblapack-dev libnlopt-dev
+          cmake --preset ${{ matrix.preset }}
+          cmake --build $BUILD --parallel
+
+      # The dependencies are compiled by vcpkg only when they, or the compiler, change.
+      - name: Runner image
+        if: runner.os == 'Windows'
+        id: image
+        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        if: runner.os == 'Windows'
+        with:
+          path: vcpkg_cache
+          key: vcpkg-${{ hashFiles('vcpkg.json') }}-${{ steps.image.outputs.version }}
+          restore-keys: vcpkg-${{ hashFiles('vcpkg.json') }}-
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT # the line above selects the copy of Visual Studio
+          $env:VCPKG_DEFAULT_BINARY_CACHE = (New-Item -ItemType Directory -Force vcpkg_cache).FullName
+          cmake --preset ${{ matrix.preset }}
+          cmake --build $env:BUILD
+
+      - name: Test
+        run: ctest --test-dir $BUILD --output-on-failure
+
+      - name: Package
+        run: |
+          cmake --build $BUILD --target package
+          mkdir out/check && cd out/check
+          cmake -E tar xvf ../../$BUILD/SOFOpt-*.zip
+          # On Windows this looks for the DLLs only in the package and in the system.
+          $(command -v python3 || command -v python) -c "import ctypes, glob, os; \
+            ctypes.CDLL(os.path.abspath(glob.glob('*/bin/*SOFOpt_Lib.*')[0])).SOFOpt_Solve_C"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.BUILD }}/SOFOpt-*.zip
+          archive: false
+          if-no-files-found: error

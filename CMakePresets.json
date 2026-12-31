@@ -24,6 +24,7 @@
                 "CMAKE_CXX_COMPILER": "cl.exe",
                 "CMAKE_BUILD_TYPE": "Release",
                 "VCPKG_TARGET_TRIPLET": "x64-windows",
+                "X_VCPKG_APPLOCAL_DEPS_INSTALL": "ON",
                 "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}\\scripts\\buildsystems\\vcpkg.cmake"
             }
         }
