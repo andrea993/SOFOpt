@@ -38,14 +38,15 @@ jobs:
           cmake --preset ${{ matrix.preset }}
           cmake --build $BUILD --parallel
 
-      # The dependencies are compiled by vcpkg only when they, or the compiler, change.
+      # vcpkg compiles the dependencies, about 15 minutes, only when they or the compiler change.
       - name: Runner image
         if: runner.os == 'Windows'
         id: image
         run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         if: runner.os == 'Windows'
+        id: cache
         with:
           path: vcpkg_cache
           key: vcpkg-${{ hashFiles('vcpkg.json') }}-${{ steps.image.outputs.version }}
@@ -62,6 +63,12 @@ jobs:
           $env:VCPKG_DEFAULT_BINARY_CACHE = (New-Item -ItemType Directory -Force vcpkg_cache).FullName
           cmake --preset ${{ matrix.preset }}
           cmake --build $env:BUILD
+
+      - uses: actions/cache/save@v6
+        if: runner.os == 'Windows' && !cancelled() && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: vcpkg_cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Test
         run: ctest --test-dir $BUILD --output-on-failure

@@ -73,6 +73,12 @@ if(WIN32)
         DESTINATION bin
         OPTIONAL
     )
+    if(VCPKG_TARGET_TRIPLET)
+        foreach(package eigen3 lapack-reference nlopt openblas vcpkg-gfortran)
+            install(FILES "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/${package}/copyright"
+                DESTINATION licenses RENAME ${package}.txt)
+        endforeach()
+    endif()
 endif()
 
 set(CPACK_GENERATOR "ZIP")
